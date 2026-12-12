@@ -1,0 +1,17 @@
+{
+  "name": "secure-document-workspace",
+  "private": true,
+  "workspaces": [
+    "api",
+    "web"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace api & npm run dev --workspace web",
+    "dev:api": "npm run dev --workspace api",
+    "dev:web": "npm run dev --workspace web",
+    "seed": "npm run seed --workspace api",
+    "test": "npm test --workspace api",
+    "build": "npm run build --workspace api && npm run build --workspace web",
+    "typecheck": "npm run typecheck --workspace api && npm run typecheck --workspace web"
+  }
+}
