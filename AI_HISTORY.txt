@@ -1,0 +1,2413 @@
+
+> i want to implement the below requirements. As maintain stack given
+
+● Bash(ls -la /d/Datastride; node -v; npm -v; docker --version; mongod --version
+      2>/dev/null | head -1; git --version)
+  ⎿  (No output)
+
+● Your folder (d:\Datastride) is empty. You have Node 24, npm 11, Docker and Git
+  installed. MongoDB isn't installed locally, so we'll run it in Docker. That
+  works out, because Docker is also the bonus item.
+
+  Here's how I'd approach it.
+
+  Stack: React (Vite) + Express + MongoDB (Mongoose), TypeScript throughout
+
+  I'd pick this over Next.js because 30% of the grade is authorization. With
+  Express, every API route sits behind one middleware chain, which makes it easy
+  to show that "no route can forget the check." It's also simple to test
+  end-to-end with supertest, and it splits cleanly into web, api and mongo
+  containers.
+
+  Key design decisions
+
+  Concern: Auth / role changes (5.3)
+  Decision: A login session ID in an httpOnly cookie. The user record and
+    their groups are reloaded from the database on every request, never cached
+    in a token. Role and group changes then apply on the user's next action
+    without extra work.
+  ────────────────────────────────────────
+  Concern: Authorization
+  Decision: One rules module, can(user, action, doc), and one loader that
+    fetches a document only if the user can see it. A request for a document
+    the user can't see returns 404, not 403, so it stays invisible. Routes
+    never query documents directly.
+  ────────────────────────────────────────
+  Concern: Data model
+  Decision: users, groups, documents with an embedded grants[] list of (user
+    or group, view/edit), versions with a unique index on (docId, versionNo),
+    and shareLinks storing only a hash of each token.
+  ────────────────────────────────────────
+  Concern: Visibility query
+  Decision: One shared filter: owner = me OR grants.principal IN [me,
+    ...myGroups]. An index on grants.principal keeps it fast. The list, search
+    and count all reuse this filter, so counts can't leak documents.
+  ────────────────────────────────────────
+  Concern: Effective access
+  Decision: Take the most generous grant (direct or via a group), then cap it
+    by role. A Viewer is always capped at view, and Editors can only grant
+    view.
+  ────────────────────────────────────────
+  Concern: Simultaneous uploads (5.5)
+  Decision: Write the file to disk under a unique name first. Then get the
+    next version number with one atomic database update, and insert the
+    version record. If any step fails, delete the file. A sweeper also removes
+    files that no version points to.
+  ────────────────────────────────────────
+  Concern: Trash (5.1)
+  Decision: Deleting sets deletedAt and deletedBy and leaves grants, versions
+    and links untouched, so restoring brings them back exactly. People with
+    view/edit access see only the name, who deleted it and when. An hourly job
+    permanently deletes documents trashed more than 7 days ago, including
+    their files. Share links stop working while a document is in the trash.
+  ────────────────────────────────────────
+  Concern: Temporary links (5.2)
+  Decision: A random 32-byte token, with expiry and revocation checked on
+    every content request. The viewer page counts down and also checks with
+    the server, then shows a "link expired" message. Content is served inline
+    with no-cache headers. We'd write down that screenshots and saving a copy
+    can't truly be blocked, and say we accepted that.
+  ────────────────────────────────────────
+  Concern: Tests (5.6)
+  Decision: Vitest + supertest + an in-memory MongoDB, so npm test is the
+    single command. A table-driven matrix covers every role against every
+    action, plus tests for guessed IDs, trash, links, group removal and role
+    changes.
+
+Build as per the Production Ready code give. Maintain folder structure as the requirement
+
+● I'll build it to the brief: React + Express + MongoDB, all in TypeScript.
+  First I'll set up the repo and write a first draft of the architecture
+  document. The brief asks for that document to be written during the build, not
+  after.
+
+● Bash(git init -q && mkdir -p api/src web/src docs && echo ok)
+  ⎿  (No output)
+
+● Write(package.json)
+  ⎿  Wrote 17 lines to package.json
+       1 {
+       2   "name": "secure-document-workspace",
+       3   "private": true,
+       4   "workspaces": [
+       5     "api",
+       6     "web"
+       7   ],
+       8   "scripts": {
+       9     "dev": "npm run dev --workspace api & npm run dev --workspac
+         e web",
+     … +8 lines (ctrl+o to expand)
+
+● Write(.gitignore)
+  ⎿  Wrote 6 lines to .gitignore
+      1 node_modules/
+      2 dist/
+      3 .env
+      4 api/storage/
+      5 *.log
+      6 coverage/
+
+● Write(.env.example)
+  ⎿  Wrote 17 lines to .env.example
+       1 # Copy to api/.env for local development. Contains no secrets.
+       2 # MongoDB connection string (local dev: start Mongo with `docker
+          compose up mongo -d`)
+       3 MONGO_URL=mongodb://localhost:27017/docworkspace
+       4 # API port
+       5 PORT=4000
+       6 # Where uploaded files are kept on the local server
+       7 STORAGE_DIR=./storage
+       8 # Days a trashed document is kept before automatic permanent rem
+         oval
+     … +9 lines (ctrl+o to expand)
+
+● Next, the architecture draft. It records the design decisions before any code
+  exists, and I'll expand it as the build goes on.
+
+● Write(ARCHITECTURE.md)
+  ⎿  Wrote 27 lines to ARCHITECTURE.md
+       1 # ARCHITECTURE — Secure Document Workspace
+       2
+       3 > Status: DRAFT v0 (written before implementation; will be expan
+         ded while building).
+       4
+       5 ## Decisions taken up-front
+       6
+       7 - **Stack:** React (Vite) SPA + Express 5 API + MongoDB (Mongoos
+         e). Chosen over Next.js so that every
+       8   API route passes through one explicit Express middleware chain
+     … +20 lines (~2 KB) (ctrl+o to expand)
+
+● Now the API package: config, models, storage, authentication and the policy
+  module.
+
+● Write(api\package.json)
+  ⎿  Wrote 36 lines to api\package.json
+       1 {
+       2   "name": "api",
+       3   "private": true,
+       4   "version": "1.0.0",
+       5   "main": "dist/server.js",
+       6   "scripts": {
+       7     "dev": "tsx watch src/server.ts",
+       8     "build": "tsc -p tsconfig.build.json",
+       9     "start": "node dist/server.js",
+      10     "seed": "tsx src/seed.ts",
+     … +26 lines (ctrl+o to expand)
+
+● Write(api\tsconfig.json)
+  ⎿  Wrote 15 lines to api\tsconfig.json
+       1 {
+       2   "compilerOptions": {
+       3     "target": "ES2022",
+       4     "module": "commonjs",
+       5     "moduleResolution": "node",
+       6     "outDir": "dist",
+       7     "rootDir": ".",
+       8     "strict": true,
+       9     "esModuleInterop": true,
+      10     "skipLibCheck": true,
+     … +5 lines (ctrl+o to expand)
+
+● Write(api\tsconfig.build.json)
+  ⎿  Wrote 8 lines to api\tsconfig.build.json
+      1 {
+      2   "extends": "./tsconfig.json",
+      3   "compilerOptions": {
+      4     "rootDir": "src",
+      5     "outDir": "dist"
+      6   },
+      7   "include": ["src"]
+      8 }
+
+● Write(api\vitest.config.ts)
+  ⎿  Wrote 12 lines to api\vitest.config.ts
+       1 import { defineConfig } from 'vitest/config';
+       2
+       3 export default defineConfig({
+       4   test: {
+       5     environment: 'node',
+       6     include: ['test/**/*.test.ts'],
+       7     testTimeout: 30000,
+       8     hookTimeout: 120000,
+       9     // One in-memory Mongo per test file; files run sequentially
+          to keep it light.
+     … +3 lines (ctrl+o to expand)
+
+● Write(api\src\config.ts)
+  ⎿  Wrote 26 lines to api\src\config.ts
+       1 import path from 'path';
+       2 import dotenv from 'dotenv';
+       3
+       4 dotenv.config();
+       5
+       6 function num(name: string, fallback: number): number {
+       7   const v = process.env[name];
+       8   if (v === undefined || v === '') return fallback;
+       9   const n = Number(v);
+      10   if (!Number.isFinite(n)) throw new Error(`Env ${name} must be
+     … +17 lines (ctrl+o to expand)
+
+● Update(api\src\config.ts)
+  ⎿  Added 3 lines, removed 2 lines
+      21    seedOnStart: process.env.SEED_ON_START === 'true',
+      22    cookieSecure: process.env.COOKIE_SECURE === 'true',
+      23    maxFileBytes: 5 * 1024 * 1024,
+      24 -  /** Allowed durations for temporary links, in minutes. */    
+      25 -  linkDurationsMinutes: [15, 60, 24 * 60] as const,            
+      24 +  /** Temporary link duration bounds, in minutes (UI offers pre
+         +sets 1m/15m/1h/24h). */                                        
+      25 +  linkMinMinutes: 1,                                           
+      26 +  linkMaxMinutes: 7 * 24 * 60,                                 
+      27  };
+
+● Write(api\src\models.ts)
+  ⎿  Wrote 130 lines to api\src\models.ts
+       1 import mongoose, { Schema, Types, InferSchemaType } from 'mongoo
+         se';
+       2
+       3 export const ROLES = ['admin', 'editor', 'viewer'] as const;
+       4 export type Role = (typeof ROLES)[number];
+       5
+       6 export const FILE_TYPES = ['pdf', 'csv', 'txt'] as const;
+       7 export type FileType = (typeof FILE_TYPES)[number];
+       8
+       9 export const GRANT_LEVELS = ['view', 'edit'] as const;
+     … +121 lines (ctrl+o to expand)
+
+● Now the shared pieces: errors, storage, file validation, and the policy module
+  that every route goes through.
+
+● Write(api\src\errors.ts)
+  ⎿  Wrote 17 lines to api\src\errors.ts
+      1 export class HttpError extends Error {
+      2   constructor(
+      3     public status: number,
+      4     message: string,
+      5     public code?: string,
+      6   ) {
+      7     super(message);
+      8   }
+      9 }
+     … +8 lines (ctrl+o to expand)
+
+● Write(api\src\storage.ts)
+  ⎿  Wrote 79 lines to api\src\storage.ts
+       1 import fs from 'fs';
+       2 import fsp from 'fs/promises';
+       3 import path from 'path';
+       4 import crypto from 'crypto';
+       5 import { config } from './config';
+       6
+       7 /**
+       8  * Blob storage abstraction. Only this module touches the filesy
+         stem layout, so swapping in an
+       9  * S3-compatible implementation would not change any route.
+     … +70 lines (ctrl+o to expand)
+● Write(api\src\fileTypes.ts)
+  ⎿  Wrote 48 lines to api\src\fileTypes.ts
+       1 import fsp from 'fs/promises';
+       2 import path from 'path';
+       3 import { FileType } from './models';
+       4 import { badRequest } from './errors';
+       5
+       6 export const MIME: Record<FileType, string> = {
+       7   pdf: 'application/pdf',
+       8   csv: 'text/csv',
+       9   txt: 'text/plain',
+      10 };
+     … +38 lines (ctrl+o to expand)
+
+● Write(api\src\auth.ts)
+  ⎿  Wrote 89 lines to api\src\auth.ts
+       1 import crypto from 'crypto';
+       2 import { Request, Response, NextFunction } from 'express';
+       3 import { Types } from 'mongoose';
+       4 import { config } from './config';
+       5 import { GroupModel, Role, SessionModel, UserModel } from './mod
+         els';
+       6 import { forbidden, unauthorized } from './errors';
+       7
+       8 export const SESSION_COOKIE = 'sid';
+       9
+     … +80 lines (ctrl+o to expand)
+
+● Write(api\src\authz\policy.ts)
+  ⎿  Wrote 79 lines to api\src\authz\policy.ts
+       1 /**
+       2  * THE authorization policy. Pure functions, no I/O: given who i
+         s asking and the document, decide
+       3  * what they may do. Every document route gets its decision from
+          here via docAccess.ts.
+       4  *
+       5  * Rules (see README "Assumptions"):
+       6  *  - admin: everything, on every document.
+       7  *  - owner (role editor): full control of their own documents;
+         may share VIEW only.
+     … +72 lines (ctrl+o to expand)
+
+● Write(api\src\authz\docAccess.ts)
+  ⎿  Wrote 89 lines to api\src\authz\docAccess.ts
+       1 /**
+       2  * The ONLY way route handlers obtain documents. Every query is
+         scoped by visibilityFilter(), so a
+       3  * document the caller may not see is indistinguishable from one
+          that does not exist (404).
+       4  */
+       5 import { isValidObjectId, Types } from 'mongoose';
+       6 import type { Actor } from '../auth';
+       7 import { DocumentDoc, DocumentModel, UserModel } from '../models
+         ';
+     … +82 lines (ctrl+o to expand)
+
+● Write(api\src\audit.ts)
+  ⎿  Wrote 23 lines to api\src\audit.ts
+       1 import { Types } from 'mongoose';
+       2 import type { Actor } from './auth';
+       3 import { AuditModel } from './models';
+       4
+       5 /** Best-effort audit record. Never lets a logging failure break
+          the user's action. */
+       6 export async function audit(
+       7   actor: Actor | null,
+       8   action: string,
+       9   documentId: Types.ObjectId | string | null,
+     … +14 lines (ctrl+o to expand)
+
+● Next come the document service and the background jobs. This is where the
+  simultaneous-upload and trash lifecycle logic lives.
+
+● Write(api\src\services\documents.ts)
+  ⎿  Wrote 138 lines to api\src\services\documents.ts
+       1 import fsp from 'fs/promises';
+       2 import { Types } from 'mongoose';
+       3 import type { Actor } from '../auth';
+       4 import { DocumentDoc, DocumentModel, ShareLinkModel, VersionMode
+         l } from '../models';
+       5 import { storage } from '../storage';
+       6 import { detectFileType, MIME, safeFilename } from '../fileTypes
+         ';
+       7 import { badRequest, conflict } from '../errors';
+       8
+     … +130 lines (ctrl+o to expand)
+
+● Write(api\src\jobs.ts)
+  ⎿  Wrote 72 lines to api\src\jobs.ts
+       1 import fsp from 'fs/promises';
+       2 import path from 'path';
+       3 import { config } from './config';
+       4 import { DocumentModel, ShareLinkModel, VersionModel } from './m
+         odels';
+       5 import { purgeDocument } from './services/documents';
+       6 import { storage } from './storage';
+       7 import { audit } from './audit';
+       8
+       9 /** Hard-delete documents that have been in the trash longer tha
+     … +64 lines (~3 KB) (ctrl+o to expand)
+
+● Next, the routes. Upload parsing only starts after the access check has
+  passed, so unauthorized callers can't fill up the disk.
+
+● Write(api\src\upload.ts)
+  ⎿  Wrote 27 lines to api\src\upload.ts
+       1 import path from 'path';
+       2 import crypto from 'crypto';
+       3 import multer from 'multer';
+       4 import { config } from './config';
+       5 import { storage } from './storage';
+       6 import { badRequest } from './errors';
+       7
+       8 /**
+       9  * Multipart parser. Files stream straight to a temp directory u
+         nder a random name (never the
+     … +18 lines (ctrl+o to expand)
+
+● Write(api\src\routes\authRoutes.ts)
+  ⎿  Wrote 48 lines to api\src\routes\authRoutes.ts
+       1 import { Router } from 'express';
+       2 import bcrypt from 'bcryptjs';
+       3 import rateLimit from 'express-rate-limit';
+       4 import { UserModel, SessionModel } from '../models';
+       5 import { badRequest, unauthorized } from '../errors';
+       6 import { createSession, hashToken, loadActor, SESSION_COOKIE, se
+         tSessionCookie } from '../auth';
+       7
+       8 export const authRouter = Router();
+       9
+     … +39 lines (ctrl+o to expand)
+
+● Write(api\src\routes\documentRoutes.ts)
+  ⎿  Wrote 350 lines to api\src\routes\documentRoutes.ts
+       1 import { Router, Request, Response } from 'express';
+       2 import { isValidObjectId, Types } from 'mongoose';
+       3 import { actorOf } from '../auth';
+       4 import {
+       5   DocContext,
+       6   loadDocForActor,
+       7   requirePerm,
+       8   serializeDoc,
+       9   userNames,
+      10   visibilityFilter,
+     … +340 lines (ctrl+o to expand)
+
+● Write(api\src\routes\publicRoutes.ts)
+  ⎿  Wrote 56 lines to api\src\routes\publicRoutes.ts
+       1 /**
+       2  * Unauthenticated access through a temporary link. The token is
+          the ONLY credential and it grants
+       3  * exactly one thing: reading the current version of one documen
+         t. There is no route here that
+       4  * lists, edits, shares or reaches any other document.
+       5  */
+       6 import { Router } from 'express';
+       7 import rateLimit from 'express-rate-limit';
+       8 import { DocumentModel, ShareLinkModel, VersionModel } from '../
+     … +49 lines (~2 KB) (ctrl+o to expand)
+
+● Write(api\src\routes\adminRoutes.ts)
+  ⎿  Wrote 100 lines to api\src\routes\adminRoutes.ts
+       1 import { Router } from 'express';
+       2 import { isValidObjectId, Types } from 'mongoose';
+       3 import { actorOf, requireRole } from '../auth';
+       4 import { AuditModel, DocumentModel, GroupModel, ROLES, Role, Use
+         rModel } from '../models';
+       5 import { badRequest, notFound } from '../errors';
+       6 import { audit } from '../audit';
+       7
+       8 export const adminRouter = Router();
+       9 // Every route below is admin-only.
+     … +91 lines (ctrl+o to expand)
+
+● Write(api\src\routes\directoryRoutes.ts)
+  ⎿  Wrote 16 lines to api\src\routes\directoryRoutes.ts
+       1 import { Router } from 'express';
+       2 import { GroupModel, UserModel } from '../models';
+       3
+       4 /** Names of people and groups, used by the share dialog. Contai
+         ns no document information. */
+       5 export const directoryRouter = Router();
+       6
+       7 directoryRouter.get('/', async (_req, res) => {
+       8   const [users, groups] = await Promise.all([
+       9     UserModel.find({}, { name: 1, role: 1 }).sort({ name: 1 }).l
+     … +8 lines (ctrl+o to expand)
+
+● Now the app wiring. Every router except login and public links is mounted
+  under one authenticate gate, and a test will enumerate all routes to prove it.
+
+● Write(api\src\app.ts)
+  ⎿  Wrote 69 lines to api\src\app.ts
+       1 import express, { NextFunction, Request, Response } from 'expres
+         s';
+       2 import cookieParser from 'cookie-parser';
+       3 import multer from 'multer';
+       4 import mongoose from 'mongoose';
+       5 import { HttpError } from './errors';
+       6 import { authenticate } from './auth';
+       7 import { authRouter } from './routes/authRoutes';
+       8 import { documentRouter } from './routes/documentRoutes';
+       9 import { adminRouter } from './routes/adminRoutes';
+     … +60 lines (ctrl+o to expand)
+
+● Write(api\src\db.ts)
+  ⎿  Wrote 11 lines to api\src\db.ts
+       1 import mongoose from 'mongoose';
+       2 import { AuditModel, DocumentModel, GroupModel, SessionModel, Sh
+         areLinkModel, UserModel, VersionModel } from './models';
+       3
+       4 export async function connectDb(url: string) {
+       5   await mongoose.connect(url);
+       6   // Build indexes up-front: the unique {documentId, versionNo}
+         index is part of the
+       7   // concurrency guarantee and must exist before the first uploa
+         d.
+     … +4 lines (ctrl+o to expand)
+
+● Write(api\src\seed.ts)
+  ⎿  Wrote 46 lines to api\src\seed.ts
+       1 import bcrypt from 'bcryptjs';
+       2 import mongoose from 'mongoose';
+       3 import { config } from './config';
+       4 import { connectDb } from './db';
+       5 import { GroupModel, Role, UserModel } from './models';
+       6
+       7 /** Demo accounts (also listed in README). Not secrets: they exi
+         st only for the assessment demo. */
+       8 export const DEMO_USERS: { username: string; name: string; role:
+          Role; password: string }[] = [
+     … +38 lines (ctrl+o to expand)
+
+● Write(api\src\server.ts)
+  ⎿  Wrote 20 lines to api\src\server.ts
+       1 import { config } from './config';
+       2 import { connectDb } from './db';
+       3 import { createApp } from './app';
+       4 import { startJobs } from './jobs';
+       5 import { seedDemoUsers } from './seed';
+       6
+       7 async function main() {
+       8   await connectDb(config.mongoUrl);
+       9   if (config.seedOnStart) {
+      10     await seedDemoUsers();
+     … +10 lines (ctrl+o to expand)
+
+● Now I'll install the dependencies and run the typecheck, in the background
+  while I set up the web app.
+
+● Bash(npm install --workspace api 2>&1 | tail -5 && cd api && npx tsc --noEmit
+      2>&1 | head -40)
+  ⎿  (No output)
+  ⎿  (timeout 6m 40s)
+● The typecheck passed. Next I'll write the authorization test suite, which
+  carries the most weight in the grading.
+
+● Write(api\test\helpers.ts)
+  ⎿  Wrote 68 lines to api\test\helpers.ts
+       1 import fs from 'fs';
+       2 import os from 'os';
+       3 import path from 'path';
+       4 import mongoose from 'mongoose';
+       5 import request from 'supertest';
+       6 import { MongoMemoryServer } from 'mongodb-memory-server';
+       7 import { createApp } from '../src/app';
+       8 import { connectDb } from '../src/db';
+       9 import { seedDemoUsers } from '../src/seed';
+      10 import { LocalDiskStorage, setStorage } from '../src/storage';
+     … +58 lines (ctrl+o to expand)
+
+● Write(api\test\authz.test.ts)
+  ⎿  Wrote 267 lines to api\test\authz.test.ts
+       1 /**
+       2  * Role × action authorization matrix, invisibility of other peo
+         ple's documents, identifier guessing,
+       3  * unauthenticated access and upload validation.
+       4  */
+       5 import { afterAll, beforeAll, describe, expect, it } from 'vites
+         t';
+       6 import { Types } from 'mongoose';
+       7 import request from 'supertest';
+       8 import { Agent, Ctx, csv, loginAll, pdf, setup, teardown, upload
+     … +260 lines (~13 KB) (ctrl+o to expand)
+
+● Next, tests for the challenge features: trash, links, groups, role changes and
+  concurrent uploads.
+
+● Write(api\test\features.test.ts)
+  ⎿  Wrote 335 lines to api\test\features.test.ts
+       1 /**
+       2  * Required challenge features: trash & restore, temporary links
+         , groups, role changes,
+       3  * simultaneous version uploads and crash clean-up.
+       4  */
+       5 import fs from 'fs';
+       6 import path from 'path';
+       7 import { afterAll, beforeAll, describe, expect, it } from 'vites
+         t';
+       8 import request from 'supertest';
+     … +327 lines (ctrl+o to expand)
+
+● Running the test suite now. The first run downloads a MongoDB binary.
+
+● Bash(npx tsc --noEmit 2>&1 | head -30; npx vitest run 2>&1 | tail -80)
+  ⎿  (No output)
+  ⎿  (timeout 10m)
+
+● All 150 tests passed on the first run, so I'm running a mutation test to
+  confirm they would catch a broken role cap and visibility filter. · summary
+
+● Bash(cp src/authz/policy.ts /tmp/policy.bak && sed -i "s/if (actor.role ===
+      'viewer' \&\& RANK\[raw\] > RANK.view) return 'view';/\/\/ MUTANT/"
+      src/authz/policy.ts &…)
+  ⎿  No matches found
+  ⎿  (timeout 5m)
+
+● Both mutations were caught, with the visibility-filter one only breaking list
+  and search tests because single fetches are guarded too. I'm noting that
+  double guard in the decision notes, and both files are restored; the React
+  frontend is next. · summary
+
+● Write(web\package.json)
+  ⎿  Wrote 24 lines to web\package.json
+       1 {
+       2   "name": "web",
+       3   "private": true,
+       4   "version": "1.0.0",
+       5   "type": "module",
+       6   "scripts": {
+       7     "dev": "vite",
+       8     "build": "tsc -b && vite build",
+       9     "preview": "vite preview",
+      10     "typecheck": "tsc -b"
+     … +14 lines (ctrl+o to expand)
+
+● Write(web\vite.config.ts)
+  ⎿  Wrote 12 lines to web\vite.config.ts
+       1 import { defineConfig } from 'vite';
+       2 import react from '@vitejs/plugin-react';
+       3
+       4 // In development the SPA and API share one origin through this
+         proxy, so the session cookie can be
+       5 // SameSite=Strict and no CORS configuration is needed. Docker u
+         ses nginx for the same purpose.
+       6 export default defineConfig({
+       7   plugins: [react()],
+       8   server: {
+     … +4 lines (ctrl+o to expand)
+
+● Write(web\tsconfig.json)
+  ⎿  Wrote 16 lines to web\tsconfig.json
+       1 {
+       2   "compilerOptions": {
+       3     "target": "ES2022",
+       4     "lib": ["ES2022", "DOM", "DOM.Iterable"],
+       5     "module": "ESNext",
+       6     "moduleResolution": "bundler",
+       7     "jsx": "react-jsx",
+       8     "strict": true,
+       9     "noEmit": true,
+      10     "skipLibCheck": true,
+     … +6 lines (ctrl+o to expand)
+
+● Write(web\index.html)
+  ⎿  Wrote 13 lines to web\index.html
+       1 <!doctype html>
+       2 <html lang="en">
+       3   <head>
+       4     <meta charset="UTF-8" />
+       5     <meta name="viewport" content="width=device-width, initial-s
+         cale=1.0" />
+       6     <meta name="referrer" content="no-referrer" />
+       7     <title>Secure Document Workspace</title>
+       8   </head>
+       9   <body>
+     … +4 lines (ctrl+o to expand)
+
+● Write(web\src\api.ts)
+  ⎿  Wrote 162 lines to web\src\api.ts
+      1 export type Role = 'admin' | 'editor' | 'viewer';
+      2 export type FileType = 'pdf' | 'csv' | 'txt';
+      3
+      4 export interface Me {
+      5   id: string;
+      6   username: string;
+      7   name: string;
+      8   role: Role;
+      9 }
+     … +153 lines (ctrl+o to expand)
+
+● Write(web\src\main.tsx)
+  ⎿  Wrote 13 lines to web\src\main.tsx
+       1 import { StrictMode } from 'react';
+       2 import { createRoot } from 'react-dom/client';
+       3 import { BrowserRouter } from 'react-router-dom';
+       4 import App from './App';
+       5 import './styles.css';
+       6
+       7 createRoot(document.getElementById('root')!).render(
+       8   <StrictMode>
+       9     <BrowserRouter>
+      10       <App />
+     … +3 lines (ctrl+o to expand)
+
+● Write(web\src\session.tsx)
+  ⎿  Wrote 59 lines to web\src\session.tsx
+       1 import { createContext, ReactNode, useCallback, useContext, useE
+         ffect, useState } from 'react';
+       2 import { api, json, Me, UNAUTHORIZED_EVENT } from './api';
+       3
+       4 interface SessionValue {
+       5   me: Me | null;
+       6   loading: boolean;
+       7   login: (username: string, password: string) => Promise<void>;
+       8   logout: () => Promise<void>;
+       9   /** Re-read the current role from the server (role changes app
+     … +51 lines (~2 KB) (ctrl+o to expand)
+
+● Write(web\src\App.tsx)
+  ⎿  Wrote 60 lines to web\src\App.tsx
+       1 import { Navigate, NavLink, Route, Routes, useLocation } from 'r
+         eact-router-dom';
+       2 import { SessionProvider, useSession } from './session';
+       3 import LoginPage from './pages/LoginPage';
+       4 import WorkspacePage from './pages/WorkspacePage';
+       5 import AdminPage from './pages/AdminPage';
+       6 import LinkViewerPage from './pages/LinkViewerPage';
+       7 import { ReactNode } from 'react';
+       8
+       9 function Shell({ children }: { children: ReactNode }) {
+     … +51 lines (ctrl+o to expand)
+
+● Write(web\src\pages\LoginPage.tsx)
+  ⎿  Wrote 79 lines to web\src\pages\LoginPage.tsx
+       1 import { FormEvent, useState } from 'react';
+       2 import { Navigate, useLocation, useNavigate } from 'react-router
+         -dom';
+       3 import { useSession } from '../session';
+       4
+       5 const DEMO = [
+       6   ['alice', 'Admin'],
+       7   ['bob', 'Editor'],
+       8   ['charlie', 'Editor'],
+       9   ['david', 'Viewer'],
+     … +70 lines (ctrl+o to expand)
+
+● Write(web\src\ui.tsx)
+  ⎿  Wrote 104 lines to web\src\ui.tsx
+       1 import { createContext, ReactNode, useCallback, useContext, useS
+         tate } from 'react';
+       2 import { ApiError } from './api';
+       3
+       4 type Toast = { id: number; kind: 'ok' | 'error'; text: string };
+       5 const ToastContext = createContext<(kind: Toast['kind'], text: s
+         tring) => void>(() => undefined);
+       6
+       7 export function ToastProvider({ children }: { children: ReactNod
+         e }) {
+     … +97 lines (ctrl+o to expand)
+
+● Write(web\src\pages\WorkspacePage.tsx)
+  ⎿  Wrote 276 lines to web\src\pages\WorkspacePage.tsx
+       1 import { useCallback, useEffect, useRef, useState } from 'react'
+         ;
+       2 import { api, DocItem, formatBytes, formatDate, json, precheckFi
+         le, uploadFile } from '../api';
+       3 import { useSession } from '../session';
+       4 import { Confirm, downloadUrl, errorText, useToast } from '../ui
+         ';
+       5 import DocumentPanel from '../components/DocumentPanel';
+       6
+       7 interface ListResponse {
+     … +269 lines (ctrl+o to expand)
+
+● Next, the document panel, which holds versions, sharing and temporary links.
+
+● Write(web\src\components\DocumentPanel.tsx)
+  ⎿  Wrote 369 lines to web\src\components\DocumentPanel.tsx
+       1 import { useCallback, useEffect, useRef, useState } from 'react'
+         ;
+       2 import { api, DocItem, formatBytes, formatDate, Grant, json, Lin
+         kInfo, precheckFile, Role, uploadFile, Version } from '../api';
+       3 import { downloadUrl, errorText, Modal, useToast } from '../ui';
+       4
+       5 interface Directory {
+       6   users: { id: string; name: string; role: Role }[];
+       7   groups: { id: string; name: string }[];
+       8 }
+     … +361 lines (ctrl+o to expand)
+● The onError callback is recreated on every parent render. That would retrigger
+  the tabs' loading effects and could loop when a request fails, so I'll make
+  it stable.
+
+● Update(web\src\components\DocumentPanel.tsx)
+  ⎿  Added 5 lines, removed 1 line
+       9 
+      10  type Tab = 'versions' | 'sharing' | 'links';
+      11 
+      12 -export default function DocumentPanel({ docId, onClose, onError
+         - }: { docId: string; onClose: () => void; onError: (e: unknown)
+         - => void }) {                                                  
+      12 +export default function DocumentPanel({ docId, onClose, onError
+         +: onErrorProp }: { docId: string; onClose: () => void; onError:
+         + (e: unknown) => void }) {                                     
+      13 +  // Stable identity: the parent's handler changes every render
+         +, and the tabs' load effects depend on it.                     
+      14 +  const onErrorRef = useRef(onErrorProp);                      
+      15 +  onErrorRef.current = onErrorProp;                            
+      16 +  const onError = useCallback((e: unknown) => onErrorRef.curren
+         +t(e), []);                                                     
+      17    const [doc, setDoc] = useState<DocItem | null>(null);
+      18    const [tab, setTab] = useState<Tab>('versions');
+      19    const [error, setError] = useState<string | null>(null);
+
+● Write(web\src\pages\LinkViewerPage.tsx)
+  ⎿  Wrote 174 lines to web\src\pages\LinkViewerPage.tsx
+       1 import { useEffect, useRef, useState } from 'react';
+       2 import { useParams } from 'react-router-dom';
+       3 import { api, ApiError, formatBytes } from '../api';
+       4
+       5 interface LinkMeta {
+       6   filename: string;
+       7   type: 'pdf' | 'csv' | 'txt';
+       8   size: number;
+       9   expiresAt: string;
+      10   serverTime: string;
+     … +164 lines (ctrl+o to expand)
+
+● Next, the admin page: roles, groups and the audit log.
+
+● Write(web\src\pages\AdminPage.tsx)
+  ⎿  Wrote 216 lines to web\src\pages\AdminPage.tsx
+       1 import { useCallback, useEffect, useState } from 'react';
+       2 import { api, formatDate, json, Role } from '../api';
+       3 import { useSession } from '../session';
+       4 import { errorText, useToast } from '../ui';
+       5
+       6 interface AdminUser {
+       7   id: string;
+       8   username: string;
+       9   name: string;
+      10   role: Role;
+     … +206 lines (ctrl+o to expand)
+
+● Bash(cd /d/Datastride/web && sed -i "s#import { ReactNode } from
+      'react';#import { ReactNode } from 'react';\nimport { ToastProvider } from
+      './ui';#" src/App.tsx &&…)
+  ⎿  (No output)
+
+● Now the stylesheet.
+
+● Write(web\src\styles.css)
+  ⎿  Wrote 160 lines to web\src\styles.css
+       1 :root {
+       2   --bg: #f5f7fa;
+       3   --card: #ffffff;
+       4   --text: #1c2433;
+       5   --muted: #6b7587;
+       6   --line: #e3e8ef;
+       7   --primary: #1f4e8c;
+       8   --primary-hover: #183f72;
+       9   --danger: #c0392b;
+      10   --ok: #1e7e4a;
+     … +150 lines (ctrl+o to expand)
+
+● Bash(cd /d/Datastride && npm install 2>&1 | tail -3 && cd web && npx tsc
+      --noEmit 2>&1 | head -30 && npx vite build 2>&1 | tail -8)
+  ⎿  (No output)
+  ⎿  (timeout 6m 40s)
+
+● The frontend typechecks and builds. Now the Docker setup, for the bonus.
+
+● Write(api\Dockerfile)
+  ⎿  Wrote 25 lines to api\Dockerfile
+       1 # Build context: repository root (uses the root npm workspace lo
+         ckfile).
+       2 FROM node:22-alpine AS build
+       3 WORKDIR /app
+       4 # mongodb-memory-server is a test-only dependency; do not downlo
+         ad a Mongo binary into the image.
+       5 ENV MONGOMS_DISABLE_POSTINSTALL=1
+       6 COPY package.json package-lock.json ./
+       7 COPY api/package.json api/
+       8 COPY web/package.json web/
+     … +17 lines (ctrl+o to expand)
+
+● Write(web\Dockerfile)
+  ⎿  Wrote 15 lines to web\Dockerfile
+       1 # Build context: repository root.
+       2 FROM node:22-alpine AS build
+       3 WORKDIR /app
+       4 ENV MONGOMS_DISABLE_POSTINSTALL=1
+       5 COPY package.json package-lock.json ./
+       6 COPY api/package.json api/
+       7 COPY web/package.json web/
+       8 RUN npm ci -w web
+       9 COPY web web
+      10 RUN npm run build -w web
+     … +5 lines (ctrl+o to expand)
+
+● Write(web\nginx.conf)
+  ⎿  Wrote 24 lines to web\nginx.conf
+       1 server {
+       2   listen 80;
+       3   server_name _;
+       4   root /usr/share/nginx/html;
+       5
+       6   # Slightly above the 5 MB app limit so the API (not nginx) pro
+         duces the friendly error message.
+       7   client_max_body_size 6m;
+       8
+       9   add_header X-Content-Type-Options nosniff always;
+     … +15 lines (ctrl+o to expand)
+
+● Write(docker-compose.yml)
+  ⎿  Wrote 47 lines to docker-compose.yml
+       1 # One command: docker compose up --build   →  http://localhost:8
+         080
+       2 services:
+       3   mongo:
+       4     image: mongo:7
+       5     restart: unless-stopped
+       6     volumes:
+       7       - mongo-data:/data/db
+       8     # Bound to localhost only, so `npm run dev` can use it; not
+         reachable from the network.
+     … +39 lines (ctrl+o to expand)
+
+● Write(.dockerignore)
+  ⎿  Wrote 8 lines to .dockerignore
+      1 **/node_modules
+      2 **/dist
+      3 api/storage
+      4 .git
+      5 **/*.log
+      6 .env
+      7 **/.env
+      8 docs/screenshots
+
+● Bash(cd /d/Datastride && docker compose up --build -d 2>&1 | tail -15)
+  ⎿  (No output)
+
+● Docker Desktop isn't running. I'll start it and wait for the engine to come
+  up.
+
+● PowerShell($p = "C:\Program Files\Docker\Docker\Docker Desktop.exe"; if
+            (Test-Path $p) { Start-Process $p; "started" } else { "not found" })
+  ⎿  not found
+
+● PowerShell((Get-Command docker).Source; Get-ChildItem "C:\Program
+            Files\Docker" -ErrorAction SilentlyContinue | Select-Object Name;
+            docker context ls)
+  ⎿  C:\Users\sanje\AppData\Local\Programs\DockerDesktop\resources\bin\dock
+     er.exe
+     NAME              DESCRIPTION                               DOCKER END
+     … +5 lines (ctrl+o to expand)
+
+● PowerShell($p = "C:\Users\sanje\AppData\Local\Programs\DockerDesktop\Docker
+            Desktop.exe"; if (Test-Path $p) { Start-Process $p; "started" } else
+            { Get-ChildItem "C:\Users\…)
+  ⎿  started
+
+● Bash(for i in $(seq 1 90); do docker info >/dev/null 2>&1 && echo READY &&
+      exit 0; sleep 2; done; echo TIMEOUT)
+  ⎿  (No output)
+  ⎿  (timeout 3m 20s)
+
+● Bash(docker compose up --build -d 2>&1 | tail -15)  ⎿  (No output)
+  ⎿  (timeout 10m)
+
+● The whole stack is up in Docker (Mongo, API, web). Next I'll smoke-test it end
+  to end through nginx on port 8080: login, upload, sharing, a temporary link,
+  then trash and restore.
+
+● Bash(cd /tmp && B=http://localhost:8080/api; docker compose -f
+      /d/Datastride/docker-compose.yml logs api 2>&1 | tail -3
+      curl -s -c bob.txt -H 'Content-Type: applicat…)
+  ⎿  (No output)
+
+● The failures came from my test script: its greedy sed pattern grabbed Bob's
+  user ID as the owner instead of the document's ID. I'm re-running with correct
+  extraction. · summary
+
+● Bash(cd /tmp && B=http://localhost:8080/api
+      first_id(){ grep -o '"id":"[a-f0-9]\{24\}"' | head -1 | cut -d'"' -f4; }…)
+  ⎿  (No output)
+
+● Every flow works in the Docker stack. I'll leave a real-time check running for
+  when the 1-minute link expires, and write the docs meanwhile.
+
+● Bash(cd /tmp && sleep 65; B=http://localhost:8080/api; TOK=$(ls -t /tmp/*.txt
+      >/dev/null; echo); curl -s -b bob.txt "$B/documents?q=smoke&status=active"
+      | grep -o '"…)
+  ⎿  Running in the background (↓ to manage)
+
+● While that runs, I'll expand the architecture draft into the full document,
+  answering all ten questions in the brief.
+
+● Write(ARCHITECTURE.md)
+  ⎿  Added 181 lines, removed 23 lines
+        1  # ARCHITECTURE — Secure Document Workspace
+        2 
+        3 -> Status: DRAFT v0 (written before implementation; will be exp
+          -anded while building).                                        
+        3 +> A short v0 of this file (the "decisions taken up-front") was
+          + written before any code; it was                              
+        4 +> expanded into this version while building. Code references a
+          +re relative to the repo root.                                 
+        5 
+        5 -## Decisions taken up-front                                   
+        6 +## 1. Main parts and request flow                             
+        7 
+        7 -- **Stack:** React (Vite) SPA + Express 5 API + MongoDB (Mongo
+          -ose). Chosen over Next.js so that every                       
+        8 -  API route passes through one explicit Express middleware cha
+          -in, which makes "no route can forget the                      
+        9 -  authorization check" easy to reason about and to test with s
+          -upertest.                                                     
+       10 -- **Sessions, not JWTs:** opaque random session token in an ht
+          -tpOnly cookie; only its SHA-256 hash is                       
+       11 -  stored. The user *and their groups* are re-read from MongoDB
+          - on every request, so role / group                            
+       12 -  changes are felt on the very next action without any token r
+          -evocation logic.                                              
+       13 -- **One policy module:** `authz/policy.ts` holds pure function
+          -s (`effectiveAccess`, `permissionsFor`).                      
+       14 -  `authz/docAccess.ts` is the *only* way routes obtain a docum
+          -ent: `loadDocForActor()` returns the doc                      
+       15 -  plus computed permissions, or throws 404. Routes never call 
+          -`DocumentModel.findById` themselves.                          
+       16 -- **Invisible = 404:** a document you cannot see returns 404 (
+          -never 403), identical to a random id.                         
+       17 -- **Data model:** `documents` embeds its `grants[]` (small, al
+          -ways read with the doc, and indexable                         
+       18 -  via a multikey index on `grants.principalId`); `versions` is
+          - a separate collection (unbounded,                            
+       19 -  unique index `{documentId, versionNo}`); `shareLinks` stores
+          - only token hashes.                                           
+       20 -- **Concurrency for versions:** file written to disk first und
+          -er a random key, then the version number                      
+       21 -  is allocated with an atomic `$inc`, then the version row is 
+          -inserted. Failures delete the file; a                         
+       22 -  sweeper removes any file not referenced by a version row.   
+       23 -- **Trash:** soft delete (`deletedAt`, `deletedBy`) keeps gran
+          -ts, versions and links untouched so that                      
+       24 -  restore is exact. A periodic job hard-deletes after 7 days. 
+       25 -- **Temporary links:** random 256-bit token shown once, hash s
+          -tored; every content request re-checks                        
+       26 -  expiry / revocation / trash state on the server; the viewer 
+          -page drops the content and shows                              
+       27 -  "link expired" when the server-provided expiry passes or a s
+          -tatus poll fails.                                             
+        8 +```mermaid                                                    
+        9 +flowchart LR                                                  
+       10 +  B[Browser<br/>React SPA] -- "HTTPS, cookie sid (httpOnly, Sa
+          +meSite=Strict)" --> N[nginx<br/>static SPA + /api proxy]      
+       11 +  A2[Anonymous browser<br/>/s/:token] --> N                   
+       12 +  N -- /api/* --> E[Express API]                              
+       13 +  subgraph E [Express API · Node/TypeScript]                  
+       14 +    direction TB                                              
+       15 +    R1[/api/auth · /api/public<br/>no session/]               
+       16 +    G[authenticate<br/>session → user + groups<br/>read fresh 
+          +from DB]                                                      
+       17 +    R2[/api/documents · /api/directory · /api/admin/]         
+       18 +    P[authz/policy.ts<br/>pure decision functions]            
+       19 +    L[authz/docAccess.ts<br/>loadDocForActor + visibilityFilte
+          +r]                                                            
+       20 +    S[services/documents.ts<br/>create · version · trash · pur
+          +ge]                                                           
+       21 +    ST[storage.ts<br/>BlobStorage interface]                  
+       22 +    J[jobs.ts<br/>purge after 7 days · orphan sweep]          
+       23 +    G --> R2 --> L --> P                                      
+       24 +    R2 --> S --> ST                                           
+       25 +  end                                                         
+       26 +  E <--> M[(MongoDB<br/>users · sessions · groups · documents 
+          +· versions · shareLinks · audits)]                            
+       27 +  ST <--> F[(Local disk<br/>storage/objects/&lt;uuid&gt;)]    
+       28 +  J --> M                                                     
+       29 +  J --> F                                                     
+       30 +```                                                           
+       31 +                                                              
+       32 +**Download, end to end:** the browser sends `GET /api/document
+          +s/:id/download` with its session cookie →                     
+       33 +nginx proxies it to Express → `authenticate` hashes the cookie
+          +, finds the session, then loads the                           
+       34 +user **and their current groups** → the route calls `loadDocFo
+          +rActor(actor, id)`, which runs a single                       
+       35 +query `{_id: id, ...visibilityFilter(actor)}`. If that returns
+          + nothing, the answer is 404 → `effectiveAccess` and           
+       36 +`permissionsFor` decide whether `canView` holds → the route lo
+          +oks up the version row for                                    
+       37 +`currentVersionNo` → `storage.open(storageKey)` streams the fi
+          +le back with `Content-Disposition`,                           
+       38 +`Cache-Control: no-store`, `nosniff` and a `sandbox` CSP → ngi
+          +nx → browser.                                                 
+       39 +                                                              
+       40 +Uploads take the same path. `multer` only starts reading the b
+          +ody **after** authentication and                              
+       41 +authorization, streams it to a temp file under a random name, 
+          +and cuts it off at 5 MB.                                      
+       42 +                                                              
+       43 +## 2. Data model                                              
+       44 +                                                              
+       45 +| Collection | Holds | Why this shape |                       
+       46 +|---|---|---|                                                 
+       47 +| `users` | username, name, bcrypt hash, `role` | Role is one 
+          +field, read on every request. |                               
+       48 +| `sessions` | SHA-256(token), userId, expiresAt (TTL index) |
+          + Stolen DB rows cannot be replayed as cookies; logout or delet
+          +ion is instant. |                                             
+       49 +| `groups` | name, `memberIds[]` (indexed) | "Which groups is 
+          +X in?" is one indexed query per request. |                    
+       50 +| `documents` | filename, type, ownerId, size, `versionCounter
+          +`, `currentVersionNo`, `grants[]`, `deletedAt`, `deletedBy`, t
+          +imestamps | Grants are **embedded**: they are few per document
+          +, always needed together with the document, and can be matched
+          + in the same query as visibility. |                           
+       51 +| `versions` | documentId, versionNo, storageKey, originalName
+          +, size, mime, uploadedBy, createdAt | Separate because the his
+          +tory is unbounded. A **unique index `{documentId, versionNo}`*
+          +* enforces consistent history. |                              
+       52 +| `shareLinks` | SHA-256(token), documentId, createdBy, expire
+          +sAt, revokedAt | The raw token is shown once and never stored.
+          + |                                                            
+       53 +| `audits` | at, actor, action, documentId, details | Admin ac
+          +tivity log (optional extra). |                                
+       54 +                                                              
+       55 +File bytes live on disk under random UUID keys (`storage/objec
+          +ts/<uuid>`). Keys are never derived from                      
+       56 +user input, so path traversal is impossible. Mongo holds only 
+          +the metadata.                                                 
+       57 +                                                              
+       58 +**Finding what a person may see:** one filter built in one pla
+          +ce (`visibilityFilter`):                                      
+       59 +`admin → {}`; otherwise `{$or: [{ownerId: me}, {"grants.princi
+          +palId": {$in: [me, ...myGroupIds]}}]}`.                       
+       60 +Lists, search (`filename` regex with special characters escape
+          +d), the type filter, **counts**, and single-document fetches a
+          +ll                                                            
+       61 +start from this filter, so they can never disagree. That is wh
+          +y invisible documents don't show up in counts.                
+       62 +It stays fast because of two indexes: `{ownerId, deletedAt, up
+          +datedAt}` and the multikey                                    
+       63 +`{"grants.principalId", deletedAt}`. Each `$or` branch is an i
+          +ndex scan bounded by what the user can see,                   
+       64 +not by the total number of documents. Results are paginated (`
+          +limit ≤ 100`). At very large scale the                        
+       65 +unanchored filename regex would move to a text or Atlas Search
+          + index (see §10).                                             
+       66 +                                                              
+       67 +## 3. Deciding every request                                  
+       68 +                                                              
+       69 +- **One policy, pure functions:** `api/src/authz/policy.ts`.  
+       70 +  `effectiveAccess(actor, doc)` returns `admin | owner | edit 
+          +| view | none`. It takes the most generous                    
+       71 +  of owner, direct grant and group grants, **then applies the 
+          +role cap**: a viewer is capped at                             
+       72 +  `view`, even on a document they own or hold an edit grant fo
+          +r. `permissionsFor(access, doc)` turns that                   
+       73 +  into `canView / canUploadVersion / canShare / canGrantEdit /
+          + canDelete / canRestore / canPurge /                          
+       74 +  canManageLinks`, taking trash state into account.           
+       75 +- **Routes cannot forget it:**                                
+       76 +  1. Every router except `/api/auth` and `/api/public` is moun
+          +ted on a `secured` router whose first                         
+       77 +     middleware is `authenticate` (`app.ts`). A test enumerate
+          +s every registered route and asserts                          
+       78 +     401 without a session, so a new route that slipped past t
+          +he gate would fail CI.                                        
+       79 +  2. Document routes can only obtain documents through `loadDo
+          +cForActor()` or the                                           
+       80 +     `visibilityFilter()` list query. A document the caller ca
+          +nnot see is a **404 with the same body as a                   
+       81 +     random id**. They can't tell "forbidden" apart from "miss
+          +ing".                                                         
+       82 +  3. Each handler states the permission it needs (`requirePerm
+          +(ctx, 'canShare')`) before doing any work.                    
+       83 +  4. The same permission object is sent to the UI, which only 
+          +*hides* buttons. The server                                   
+       84 +     re-checks everything.                                    
+       85 +- **Defense in depth:** a mutation test (removing the visibili
+          +ty filter) showed that single-document routes                 
+       86 +  were still protected by `effectiveAccess` returning `none`, 
+          +and the list tests caught the leak.                           
+       87 +                                                              
+       88 +## 4. Life of a temporary link                                
+       89 +                                                              
+       90 +1. **Create:** the owner or an admin picks a duration (1 min d
+          +emo, 15 min, 1 h, 24 h; the server accepts 1 min to 7 days).  
+       91 +   The server generates 32 random bytes (base64url), stores **
+          +only the SHA-256 hash** with `expiresAt`, and                 
+       92 +   returns `/s/<token>` once.                                 
+       93 +2. **Use:** `/s/<token>` is a standalone page with no app shel
+          +l. It calls `GET /api/public/links/:token`                    
+       94 +   (metadata plus server time) and `GET …/content` (inline byt
+          +es). Every call re-checks: the link exists,                   
+       95 +   is not revoked, has not expired, and the document exists an
+          +d is **not in the trash**. The recipient can                  
+       96 +   view only the **current** version of that one document. No 
+          +public route lists, edits, shares or                          
+       97 +   touches anything else, and the token is not a session.     
+       98 +3. **Expiry while viewing:** the content is held in memory onl
+          +y (a blob URL or a string). A countdown corrected for         
+       99 +   clock skew with the server's time removes the content and s
+          +hows **"Link expired"** at the exact second. Even if          
+      100 +   the client were tampered with, any further request returns 
+          +`410 LINK_EXPIRED`.                                           
+      101 +4. **Ending early:** the owner or an admin sees the active lin
+          +ks (not expired, not revoked) and can end one. The viewer     
+      102 +   polls every 10 s, so a revoked or trashed link disappears w
+          +ithin 10 s, and immediately for any new request.              
+      103 +5. **What we accept:** "view only" cannot be fully enforced in
+          + a browser. Someone who can see a                             
+      104 +   document can screenshot it, save the in-memory copy with de
+          +vtools, or use the PDF viewer's own controls.                 
+      105 +   We hide the PDF toolbar, block the context menu, send `no-s
+          +tore` and serve inline, which deters                          
+      106 +   casual saving. We **do not** claim DRM. We also accept up t
+          +o a 10 s revocation lag for an already-open page,             
+      107 +   and that a forwarded link works for whoever holds it until 
+          +it expires (it is a bearer token). Mitigations:               
+      108 +   short lifetimes, early revocation, rate limiting, `Referrer
+          +-Policy: no-referrer`, and an audit entry for every view.     
+      109 +                                                              
+      110 +## 5. Life of a deleted document                              
+      111 +                                                              
+      112 +- **Trash** (`DELETE /documents/:id`, owner or admin only) set
+          +s `deletedAt` and `deletedBy` and touches nothing             
+      113 +  else. Grants, version rows, files and links all stay. People
+          + who had access through grants (direct or group)              
+      114 +  see a **tombstone**: name, who deleted it, when. They get `4
+          +10` on content. Owner and admin can still view                
+      115 +  and download every version, and can restore or purge. No new
+          + versions, shares or links are allowed while it is trashed.   
+      116 +  Temporary links stop working (`DOC_UNAVAILABLE`).           
+      117 +- **Restore** clears the two fields. Versions, sharing and une
+          +xpired links come back exactly as they were.                  
+      118 +- **Permanent delete** (manual, or `jobs.ts` once `deletedAt` 
+          +is older than 7 days, checked hourly)                         
+      119 +  first deletes the document row (it vanishes everywhere at on
+          +ce), then the links, then the version rows, then the files.   
+      120 +  A Mongo TTL index was rejected for this: it would drop the r
+          +ow but leave the versions and files behind.                   
+      121 +                                                              
+      122 +## 6. Role and group changes for signed-in users              
+      123 +                                                              
+      124 +There are no claims in the cookie. `authenticate` re-reads the
+          + user's **role** and **group memberships**                    
+      125 +from Mongo on every request, so the **next action** after an a
+          +dmin's change uses the new rights. Nothing has to be          
+      126 +revoked. The UI also refreshes `/auth/me` on window focus, eve
+          +ry 30 s, and after any refused action,                        
+      127 +so buttons catch up. The server never depends on that. Removin
+          +g someone from a group removes the access it                  
+      128 +gave on their next request, while access granted directly stay
+          +s. Deleting a group also removes its grants.                  
+      129 +Admins cannot change their own role, which prevents locking ev
+          +eryone out.                                                   
+      130 +                                                              
+      131 +## 7. Failure part-way through                                
+      132 +                                                              
+      133 +| Operation | Order | If it dies between steps |              
+      134 +|---|---|---|                                                 
+      135 +| Upload | temp file → validate → `rename` to `objects/<uuid>`
+          + → insert document → insert version 1 | Errors are compensated
+          + in code (delete document row and file). On a crash, the sweep
+          +er removes files with no version row after a 1 h grace period,
+          + plus stale temp files. |                                     
+      136 +| New version | file stored → `$inc versionCounter` → insert v
+          +ersion → move `currentVersionNo` forward (`$lt` guard) | A fai
+          +led insert deletes the file. A crash leaves at most a gap in n
+          +umbering (v3, v5) or an unreferenced file. History is never in
+          +consistent. |                                                 
+      137 +| Simultaneous versions | each upload writes its own UUID file
+          +, and the atomic `$inc` hands out distinct numbers | The uniqu
+          +e index rejects duplicates. The pointer only moves forward, so
+          + the highest number wins whatever the finishing order. Tested 
+          +with 8 parallel uploads. |                                    
+      138 +| Permanent delete | document → links → versions → files | Lef
+          +tover version rows, links and files for a missing document are
+          + removed by the sweeper. A visible document never loses its fi
+          +les. |                                                        
+      139 +                                                              
+      140 +Multi-document transactions were not used because they need a 
+          +replica set, and the ordering and compensation above          
+      141 +are enough. On Atlas or a replica set, the document and versio
+          +n inserts would go in one transaction.                        
+      142 +                                                              
+      143 +## 8. Running on AWS                                          
+      144 +                                                              
+      145 +- **Files:** a private S3 bucket (block public access, SSE-KMS
+          +, versioning, lifecycle rule for                              
+      146 +  temp uploads). `BlobStorage` gets an S3 implementation. Down
+          +loads use short-lived (60 s) **pre-signed GET URLs**          
+      147 +  issued only *after* the same authorization check, or a strea
+          +m through the API for link viewers.                           
+      148 +- **Data:** MongoDB Atlas (VPC peering / PrivateLink) or Amazo
+          +n DocumentDB, with backups.                                   
+      149 +- **App:** container images in ECR, running on ECS Fargate beh
+          +ind an ALB with an ACM certificate (HTTPS, `COOKIE_SECURE=true
+          +`). The SPA                                                   
+      150 +  is served from S3 + CloudFront, with `/api/*` routed to the 
+          +ALB.                                                          
+      151 +- **Secrets:** Secrets Manager / SSM Parameter Store injected 
+          +as ECS task secrets. The task's IAM role is                   
+      152 +  scoped to the bucket and KMS key. Nothing goes in images or 
+          +the repo.                                                     
+      153 +- **Jobs:** the purge and sweep jobs run as an EventBridge-sch
+          +eduled ECS task instead of inside every web task.             
+      154 +- **Deploy:** GitHub Actions runs typecheck and tests, builds 
+          +the images, pushes to ECR, then does a rolling ECS deploy. WAF
+          + and                                                          
+      155 +  rate limits sit on the ALB, and logs and metrics go to Cloud
+          +Watch.                                                        
+      156 +                                                              
+      157 +## 9. Several copies behind a load balancer                   
+      158 +                                                              
+      159 +| Breaks | Fix |                                              
+      160 +|---|---|                                                     
+      161 +| Local-disk files are only on the instance that received the 
+          +upload | Shared object storage (S3, or MinIO locally). The int
+          +erface already exists. |                                      
+      162 +| `express-rate-limit` counters are per process | Redis-backed
+          + store, or WAF rate rules. |                                  
+      163 +| Purge/sweep jobs run in every copy (harmless but wasteful, a
+          +nd the sweeper could race in-flight uploads elsewhere) | A sin
+          +gle scheduled job, or a Mongo lease lock. The 1 h grace period
+          + already protects in-flight uploads. |                        
+      164 +| Sessions | Already stored in Mongo, so no sticky sessions ar
+          +e needed. |                                                   
+      165 +| Role and group freshness | Already read from the DB per requ
+          +est. If a cache is added later, invalidate it on change throug
+          +h pub/sub. |                                                  
+      166 +                                                              
+      167 +## 10. Left out deliberately / next                           
+      168 +                                                              
+      169 +Left out: registration, password reset and SSO (out of scope);
+          + CSRF tokens (SameSite=Strict on a single origin covers this  
+      170 +here); antivirus scanning; full-text search; ownership transfe
+          +r; renaming documents; pagination controls in the UI          
+      171 +(the API supports them); a CSV inspection service; S3/MinIO st
+          +orage.                                                        
+      172 +Next: MinIO-backed `BlobStorage`; a replica set with transacti
+          +ons; an Atlas Search or text index; scanning uploads for      
+      173 +malware; ownership transfer when a user is demoted or removed;
+          + per-document audit view for owners; e2e tests with Playwright
+          +.                                                             
+      174 +                                                              
+      175 +## Threat model                                               
+      176 +                                                              
+      177 +1. **Guessing or enumerating document IDs** → visibility is sc
+          +oped in the query, and a uniform 404 is returned. Tested with 
+          +random, malformed and other users' IDs. *Defended.*           
+      178 +2. **Privilege escalation** (a viewer writing, an editor grant
+          +ing edit, edit given to a viewer, a demoted user keeping right
+          +s) → role cap in one policy, role read per request. Covered by
+          + the test matrix. *Defended.*                                 
+      179 +3. **Leaks through search or counts** → the same visibility fi
+          +lter is used for counts and lists, and search input is regex-e
+          +scaped. *Defended.*                                           
+      180 +4. **Malicious uploads** (wrong type, oversized, HTML or scrip
+          +t disguised as .txt, path-traversal filenames) → extension plu
+          +s magic-byte checks, a 5 MB streaming cap, random storage keys
+          +, cleaned filenames, `nosniff` and a `sandbox` CSP on download
+          +s. *Defended.* **Malware inside a valid PDF is not scanned:** 
+          +this would need ClamAV or a vendor service, so it was left out
+          + for time.                                                    
+      181 +5. **Session theft or CSRF** → httpOnly, SameSite=Strict cooki
+          +e, hashed session tokens, `Secure` flag in production. XSS is 
+          +limited by React escaping. *Mostly defended.* There is no CSP 
+          +on the SPA itself yet.                                        
+      182 +6. **Brute-force login** → per-IP rate limit and a dummy hash 
+          +so timing doesn't reveal which usernames exist. *Partly defend
+          +ed.* There is no account lockout.                             
+      183 +7. **Link token leakage** (forwarding, Referer, logs) → short 
+          +lifetimes, revocation, hashed storage, `no-referrer`. *Accepte
+          +d:* a forwarded link works until it expires, because it is a b
+          +earer token by design.                                        
+      184 +8. **"View only" bypass** (screenshots, devtools) → *accepted 
+          +and documented.* This cannot be enforced in a browser.        
+      185 +9. **Disk exhaustion by a legitimate editor uploading many 5 M
+          +B files** → *not handled.* Quotas would be next.              
+
+> Use ngok to test the locally. split the agent implement the solution
+
+● Agent 1 will write the README and decision notes (docs only), and Agent 2 will
+  independently review the authorization code in api/ and add missing tests,
+  while I set up ngrok and test the Docker stack through the public URL.
+  · summary
+
+● 2 background agents launched (↓ to manage)
+   ├ Write README and decision notes
+   └ Review authz code, add tests
+
+● Bash(which ngrok 2>/dev/null || where.exe ngrok 2>/dev/null || ls
+      "$LOCALAPPDATA/Microsoft/WinGet/Links" 2>/dev/null | grep -i ngrok; ngrok
+      version 2>&1; ngrok confi…)
+  ⎿  (file diff unavailable for this command)
+
+● Background command "After 65s, check the 1-minute link no longer listed as
+  active" completed (exit code 0)
+
+● ngrok is installed and configured, so I'll start a tunnel to the Docker stack
+  on port 8080.
+
+  Read 1 file (ctrl+o to expand)
+
+● Bash(ngrok http 8080 --log=stdout --log-format=logfmt)
+  ⎿  Running in the background (↓ to manage)
+
+● The 1-minute link dropped off the active list after 65 seconds, so real-time
+  expiry works. Next I'll get the public tunnel URL.
+
+● Bash(for i in $(seq 1 20); do U=$(curl -s http://127.0.0.1:4040/api/tunnels |
+      grep -o '"public_url":"https[^"]*"' | head -1 | cut -d'"' -f4); [ -n "$U"
+      ] && echo "$U…)
+  ⎿  (file diff unavailable for this command)
+
+● Bash(cd "$TEMP" && U=https://grafting-naturist-dollop.ngrok-free.dev;
+      B=$U/api; H='ngrok-skip-browser-warning: 1'
+      first_id(){ grep -o '"id":"[a-f0-9]\{24\}"' | head…)
+  ⎿  (No output)
+
+● Everything works through the public ngrok URL:
+
+  ┌────────────────────────────────────┬────────────────────────────────────┐
+  │               Check                │               Result               │
+  ├────────────────────────────────────┼────────────────────────────────────┤
+  │ Health and app page                │ OK, database connected             │
+  ├────────────────────────────────────┼────────────────────────────────────┤
+  │ Bob uploads over HTTPS             │ 201                                │
+  ├────────────────────────────────────┼────────────────────────────────────┤
+  │ Charlie (other editor) opens Bob's │ 404                                │
+  │  document                          │                                    │
+  ├────────────────────────────────────┼────────────────────────────────────┤
+  │ Request without signing in         │ 401                                │
+  ├────────────────────────────────────┼────────────────────────────────────┤
+  │ Temporary link                     │ 200, then LINK_REVOKED after Bob   │
+  │                                    │ ended it                           │
+  ├────────────────────────────────────┼────────────────────────────────────┤
+  │ 1-minute link checked after 65     │ no longer listed as active         │
+  │ seconds                            │                                    │
+  └────────────────────────────────────┴────────────────────────────────────┘
+
+  Public URL: https://grafting-naturist-dollop.ngrok-free.dev. Sign in as bob /
+  bob123, charlie / charlie123, and so on. On first visit, ngrok's free tier
+  shows a warning page; click "Visit Site".
+
+  This is a security exposure: while the tunnel runs, anyone with the URL can
+  sign in with the demo passwords. Tell me when you're done testing and I'll
+  stop it.
+
+  Two quirks show up behind the tunnel:
+  - Login rate limit is shared: behind ngrok and nginx, all visitors look like
+    one IP to the API. The login limit of 20 tries per 15 minutes therefore
+    applies to everyone together. That's fine for a demo, and I'll list it under
+    known limitations.
+  - Cookie Secure flag is off: it's off by default because local HTTP needs it
+    off. ngrok still serves the site over HTTPS. Setting COOKIE_SECURE=true
+    turns the flag on when running behind HTTPS.
+
+  The README and decision-notes agent, and the code-review agent, are both still
+  running. I'll report their results and the final test count when they finish.
+
+● Agent "Write README and decision notes" finished · 55s
+
+● The docs agent has finished. I'll update the ngrok entry in the decision notes
+  from pending to the actual result.
+
+  Searched for 1 pattern (ctrl+o to expand)
+
+● Update(DECISIONS.md)
+  ⎿  Added 1 line, removed 1 line
+      52  - **curl smoke test through nginx:** 404 before sharing and 200
+           after, viewer upload 403, temporary link 200,
+      53    SPA route `/s/:token` 200, link while trashed 410 `DOC_UNAVAI
+          LABLE`, restore brings the link back (200),
+      54    6 MB upload 413 with a clear message.
+      55 -- **Public test over ngrok:** _pending (being run by the main a
+         -gent)._                                                        
+      55 +- **Public test over ngrok (HTTPS → nginx → API):** health OK; 
+         +SPA served; Bob uploaded (201); Charlie got 404 on Bob's doc; a
+         +nonymous list 401; temporary link served content (200) then `LI
+         +NK_REVOKED` (410) after early revocation; a 1-minute link disap
+         +peared from the active list after 65 s. Observed behind the tun
+         +nel: all clients share one IP for rate limiting (`trust proxy` 
+         += 1 hop) and the cookie lacks `Secure` unless `COOKIE_SECURE=tr
+         +ue`.                                                           
+
+● I've updated the decision notes. The README and decision notes are done. The
+  code-review agent is still running and has started editing files under api/.
+  I'll report what it finds and re-run the full test suite when it finishes. The
+  ngrok tunnel is still up.
+
+> Shall we seprate the frontend and backend or doing as monorepo is fine for
+  this assesment. what do you say
+
+● I'd keep the monorepo. It suits this assessment better, and the code is
+  already split where it matters.
+
+  Why the monorepo fits:
+  - One submission: the brief asks for "Source repository" (singular), and the
+    Docker bonus requires the app to start "from a clean checkout using only the
+    documented command." One repo makes docker compose up --build work out of
+    the box. Two repos would mean cloning both side by side and documenting how
+    they connect.
+  - One test command: npm test from the root covers everything.
+  - Same-origin security stays simple: the session cookie is SameSite=Strict,
+    and there's no CORS because nginx (or the Vite proxy in development) serves
+    the frontend and API from one origin. Separate repos tend to drift toward
+    separate origins, which brings CORS setup, weaker cookie settings and CSRF
+    tokens. That's more attack surface for no gain here.
+  - Reviewers can follow changes: your AI history and git history will show an
+    API change and its matching UI change together, which helps the "how you
+    directed the tool" part of the grade.
+
+  It's already separated where it counts:
+  - api/ and web/ are separate npm workspaces with their own dependencies,
+    tsconfig and Dockerfile.
+  - They build into separate containers and could deploy independently.
+  - They share no code. The frontend only talks to the API over HTTP.
+
+  When splitting would make sense: separate teams, different release schedules,
+  or the API serving other clients such as mobile apps. That's worth one line in
+  ARCHITECTURE §10 as a future step. It isn't worth doing in a 2.5-hour
+  exercise.
+
+  If you want one improvement in this direction, the most useful would be a
+  small shared/ workspace for the API types, so the frontend's DocItem and
+  Permissions types can't drift from the server's. It's optional. I'd only do it
+  if time is left after the review agent's fixes are in.
+
+> did you maintain production ready folder structure
+
+  Searched for 1 pattern (ctrl+o to expand)
+
+● Partly. The layering and security boundaries are production-grade, but the
+  file organisation is assessment-grade. Here's an honest breakdown.
+
+  What's production-quality:
+  - Clear layers in the API: routes/ (HTTP), authz/ (policy and the document
+    loader), services/ (business logic), storage.ts (file storage behind an
+    interface), jobs.ts (background work), and app.ts kept separate from
+    server.ts, so tests can create the app without starting a server.
+  - Config only from the environment, with .env.example holding no secrets.
+  - Separate build config and multi-stage Dockerfiles, with the app running as a
+    non-root user.
+  - Tests outside src/, so they never ship in the image.
+  - Frontend split into pages/, components/ and an API client.
+
+  What a production codebase would do differently:
+
+  Issue: Nine loose files at the top of api/src (auth, audit, errors, upload,
+    fileTypes…) instead of grouped folders
+  Where: api/src/
+  ────────────────────────────────────────
+  Issue: All seven models in one 130-line file
+  Where: models.ts (api/src/models.ts)
+  ────────────────────────────────────────
+  Issue: Sharing and link logic sits inside route handlers, not services; the
+    routes file is 377 lines
+  Where: documentRoutes.ts (api/src/routes/documentRoutes.ts)
+  ────────────────────────────────────────
+  Issue: Request bodies validated by hand instead of with schemas (e.g. zod)
+  Where: routes
+  ────────────────────────────────────────
+  Issue: console.log instead of a structured logger (e.g. pino)
+  Where: throughout
+  ────────────────────────────────────────
+  Issue: Three tabs in one 373-line component, and ui.tsx is a catch-all
+  Where: DocumentPanel.tsx (web/src/components/DocumentPanel.tsx), ui.tsx
+    (web/src/ui.tsx)
+  ────────────────────────────────────────
+  Issue: No ESLint/Prettier config and no CI workflow
+  Where: repo root
+  ────────────────────────────────────────
+  Issue: API types duplicated by hand in the frontend
+  Where: web/src/api.ts
+
+  What I'd do: a light restructure of about 15–20 minutes, without
+  over-engineering:
+
+  api/src/
+    app.ts  server.ts  config.ts
+    core/        db.ts errors.ts logger.ts
+    models/      user.ts group.ts document.ts version.ts shareLink.ts session.ts
+  audit.ts index.ts
+    auth/        session.ts  rateLimits.ts
+    authz/       policy.ts  docAccess.ts
+    services/    documents.ts  sharing.ts  links.ts
+    storage/     blobStorage.ts  fileTypes.ts  upload.ts
+    routes/      (thin: parse → authorize → call service → respond)
+    jobs/        purge.ts
+    scripts/     seed.ts
+  web/src/
+    api/  hooks/  components/ (Modal, Toast, Confirm)  features/documents/
+  (VersionsTab, SharingTab, LinksTab)  pages/
+  .github/workflows/ci.yml   (typecheck + tests)
+  .eslintrc / .prettierrc
+
+  I'd leave out zod, pino and a shared types package. They're worth listing in
+  ARCHITECTURE §10 as next steps, but they cost time you'd rather spend on the
+  demo and screenshots. Reviewers grade "code quality" at only 5%; authorization
+  correctness is 30%.
+
+  The restructure has to wait for the review agent, which is still editing api/
+  files. Moving files now would cause conflicts. Once it finishes, I'd do the
+  restructure as a moves-only change, re-run all tests to prove behaviour is
+  unchanged, and rebuild Docker.
+
+  Should I do the light restructure, plus the CI workflow and lint config, once
+  the review agent finishes?
+● Agent "Review authz code, add tests" finished · 3m 9s
+
+● The review agent has finished. Before accepting its changes, I'll re-run the
+  full test suite myself and read the parts it changed.
+
+● Bash(cd /d/Datastride/api && npx tsc --noEmit && npx vitest run 2>&1 | grep -E
+      "Test Files|Tests |FAIL|×" | head; grep -n
+      "DOC_GONE\|deleteOne\|requireLinkOversight"…)
+  ⎿  (No output)
+  ⎿  (timeout 5m)
+
+  Read 2 files (ctrl+o to expand)
+
+● The changes check out and the full suite passes at 161, though the
+  concurrent-sharing test would have passed before the fix too, so that fix is
+  reasoned rather than proven. I'll note that in the decision notes, update the
+  test counts, and rebuild Docker. · summary
+
+● Bash(cd /d/Datastride && grep -n "150" README.md DECISIONS.md | head)
+  ⎿  (No output)
+
+● Bash(sed -i '47s/There are 150 tests/There are 161 tests/' README.md && sed -i
+      '45s/\*\*150 automated tests\*\*/**161 automated tests**/' DECISIONS.md
+      && cat >> DECI…)
+  ⎿  (No output)
+  ⎿  (timeout 10m)
+
+● Bash(sleep 4; curl -s
+      https://grafting-naturist-dollop.ngrok-free.dev/api/health -H
+      'ngrok-skip-browser-warning: 1'; echo; docker compose -f
+      /d/Datastride/docker-com…)
+  ⎿  (No output)
+
+● The review agent found and fixed four real bugs. I checked its work: I read
+  each change and re-ran the full suite myself, which now shows 161 tests
+  passing.
+
+  1. Failed version upload: a failure partway through could leave a version
+     record pointing at a file that had been deleted. Now both are removed
+     together.
+  2. Upload during permanent delete: an upload landing while the document was
+     being permanently deleted returned success and left a stray version record.
+     It now returns 409 and cleans up.
+  3. Sharing collisions: two people sharing with the same user at the same
+     moment could silently lose one of the access levels, and a share could be
+     saved on a document that had just been moved to the trash. Both are fixed;
+     sharing a trashed document now returns 410.
+  4. Unshare: removing access ignored whether the target was a user or a group.
+     It now matches both.
+
+  It also changed one behaviour: owners and admins can now see and end temporary
+  links while a document is in the trash. Before, a link they wanted dead would
+  come back to life on restore. Creating new links on a trashed document is
+  still blocked.
+
+  One caveat: the agent's test for fix 3 would also have passed before the fix,
+  so that fix rests on reasoning rather than a failing test. I've recorded this
+  in DECISIONS.md along with the other findings.
+
+  The README and decision notes are written. Two things are left for you:
+  - "Candidate's own corrections" section in DECISIONS.md: add anything you
+    questioned or rejected yourself.
+  - Screenshots or a short recording: I can't capture these. The brief wants the
+    main flows, a link expiring (use the 1-minute option), trash and restore,
+    and an access restriction being enforced.
+
+  Docker is rebuilt with the fixes and healthy, and the ngrok URL still works.
+  Anyone with the URL can sign in using the demo passwords, so tell me when to
+  stop the tunnel. Nothing has been committed to git yet.
+
+  The review agent is done, so nothing blocks the folder restructure now. It
+  would take about 15–20 minutes: move files only, no behaviour changes, re-run
+  all tests, and add a CI workflow plus lint config.
+
+  Should I do the folder restructure now, and commit everything to git
+  afterwards?
+
+> <ide_opened_file>The user opened the file d:\Datastride\DECISIONS.md in the
+  IDE. This may or may not be related to the current task.</ide_opened_file>
+
+> 99% everything is working right?
+
+● Not quite. The backend is verified to a high level of confidence, but nobody
+  has used the React UI in a real browser yet, including me.
+
+  Verified with evidence:
+  - API logic and authorization: 161 automated tests passing, cross-checked by
+    deliberately breaking the code, which the tests caught.
+  - Running stack: Docker starts cleanly from scratch and seeds the demo users.
+  - Real HTTP requests through nginx and the ngrok URL: login, upload, the 404
+    isolation between users, sharing, temporary link create/revoke/expire,
+    trash/restore, and the 5 MB limit.
+  - Frontend: it typechecks and builds without errors.
+
+  Not verified:
+  - The UI in a browser: I don't have a browser tool in this session, so no
+    buttons have been clicked. Compiling cleanly doesn't mean the screens behave
+    right. The parts most likely to break are the expired-link screen at the
+    moment of expiry, the PDF preview in the link viewer (browsers differ), the
+    upload progress bar, and the mobile layout.
+  - Screenshots or recording: these are required for submission.
+  - Git: nothing is committed yet.
+
+  A 10-minute click-through covers the gap. Open http://localhost:8080 (or the
+  ngrok URL):
+
+  1. Bob: upload a PDF, CSV and TXT; try a .exe and a file over 5 MB (each
+     should show an error message); search and filter by type.
+  2. Bob: in "Manage" → Sharing, give David "Can view". Confirm "Can edit" is
+     greyed out for Bob.
+  3. Bob: upload a new version, then download v1 from the Versions tab.
+  4. Bob: create a 1-minute link and open it in a private window. Watch the
+     countdown reach zero and the "Link expired" screen appear. Screenshot this.
+  5. Charlie: confirm Bob's documents are invisible.
+  6. David: confirm there's no upload button and the shared doc is
+     download-only.
+  7. Bob: delete the doc. David should then see "Deleted by Bob on …". Bob
+     restores it from Trash, and David's access returns.
+  8. Alice (open David's tab beside hers): change David to editor in Admin,
+     click anything in David's tab, and the upload button should appear without
+     signing in again.
+
+  If anything misbehaves, send me what you saw (a screenshot or the error text)
+  and I'll fix it. Once it all checks out, the remaining steps are the
+  screenshots, your own notes in DECISIONS.md, a git commit, and exporting this
+  conversation as the AI history.
+
+> now where is the issue?
+
+● You didn't attach a screenshot or describe what went wrong, so I'll start from
+  the server logs. If you were just clicking through, any failure should show
+  up there.
+
+● Bash(echo "== API errors ==" && docker compose logs api --since 30m 2>&1 |
+      grep -iv "listening\|ensured" | tail -30; echo "== nginx non-2xx (last
+      30m) ==" && docker…)
+  ⎿  (No output)
+
+● The logs show no issue. There are no API errors at all, and every non-2xx
+  response comes from my own curl tests, each one an expected result:
+
+  ┌──────────────────────────┬──────────────────────────────────────────────┐
+  │          Logged          │                   Meaning                    │
+  ├──────────────────────────┼──────────────────────────────────────────────┤
+  │ The early 404s at 07:13  │ my test script's mistake: it sent Bob's user │
+  │                          │  ID as a document ID                         │
+  ├──────────────────────────┼──────────────────────────────────────────────┤
+  │ 404 for Charlie on Bob's │ isolation working                            │
+  │  document                │                                              │
+  ├──────────────────────────┼──────────────────────────────────────────────┤
+  │ 403 on upload            │ David (viewer) blocked from uploading        │
+  ├──────────────────────────┼──────────────────────────────────────────────┤
+  │ 413                      │ the over-5 MB file rejected                  │
+  ├──────────────────────────┼──────────────────────────────────────────────┤
+  │ 401                      │ anonymous request rejected                   │
+  ├──────────────────────────┼──────────────────────────────────────────────┤
+  │ 410                      │ trashed and revoked links refused            │
+  └──────────────────────────┴──────────────────────────────────────────────┘
+
+  There isn't a single request from a browser (every entry is from curl). So
+  nobody has used the UI yet, through localhost:8080 or through the ngrok URL.
+  If you saw a problem, it was probably somewhere else:
+  - Dev server instead of Docker: if you ran npm run dev, the app is at
+    http://localhost:5173 and needs Mongo running.
+  - ngrok's warning page: ngrok's free tier shows a warning page first; click
+    "Visit Site".
+  - Something in the editor: for example, the DECISIONS.md file you have open.
+
+  Tell me what you were doing and what you saw (the page, the error message, or
+  a screenshot), and I'll track it down.
+
+> the code is optmimized right?
+
+● It's optimized for what matters at this scale, but it isn't tuned for high
+  load, and I haven't run any load tests or benchmarks. Here's the honest
+  picture.
+
+  Already handled well:
+  - No N+1 queries: owner and uploader names for a whole list come from one
+    batched query, not one query per row.
+  - Streamed files: uploads go straight to disk and downloads stream from disk,
+    so a 5 MB file is never held in server memory. The size limit cuts an upload
+    off while it's still arriving.
+  - Indexed visibility: "documents I can see" uses two indexes (owner, and
+    grants by user or group), so it scans only what the user can see, not the
+    whole collection.
+  - Parallel queries where they're independent: the list count and page query
+    run at the same time.
+  - Concurrency without locks: new versions use one atomic database increment.
+  - Frontend: search waits until typing pauses (debounced), and the bundle is
+    about 93 KB gzipped.
+
+  Not optimized (fine for the assessment; these would matter at scale):
+
+  ┌───────────────────────────┬──────────────────────┬─────────────────────┐
+  │           Issue           │        Impact        │         Fix         │
+  ├───────────────────────────┼──────────────────────┼─────────────────────┤
+  │ Every request makes 3     │ about 3 round-trips  │ run user and groups │
+  │ sequential DB calls       │ of latency per       │  in parallel, or    │
+  │ (session, user, groups)   │ request              │ one aggregation     │
+  ├───────────────────────────┼──────────────────────┼─────────────────────┤
+  │ Search uses a regex that  │ for admins (who see  │                     │
+  │ can match anywhere in the │ everything) it scans │ text index or Atlas │
+  │  name, so it can't use an │  every document      │  Search             │
+  │  index                    │                      │                     │
+  ├───────────────────────────┼──────────────────────┼─────────────────────┤
+  │ Paging skips over earlier │ deep pages get       │ cursor (keyset)     │
+  │  rows                     │ slower               │ pagination          │
+  ├───────────────────────────┼──────────────────────┼─────────────────────┤
+  │ Sorting by trash state    │ sorting happens in   │ add a matching      │
+  │ and date doesn't match an │ memory               │ index, or drop the  │
+  │  index exactly            │                      │ trash-state sort    │
+  ├───────────────────────────┼──────────────────────┼─────────────────────┤
+  │ Audit log writes are      │ a few ms added to    │ write in the        │
+  │ awaited before responding │ each action          │ background, or use  │
+  │                           │                      │ a queue             │
+  ├───────────────────────────┼──────────────────────┼─────────────────────┤
+  │ The orphan sweeper loads  │ memory and time grow │ batch it, or use S3 │
+  │ every storage key and     │  with the total      │  inventory and      │
+  │ lists the whole folder    │ number of files      │ lifecycle rules     │
+  ├───────────────────────────┼──────────────────────┼─────────────────────┤
+  │ No code splitting in the  │ the admin page loads │ lazy-load routes    │
+  │ frontend                  │  for every user      │                     │
+  └───────────────────────────┴──────────────────────┴─────────────────────┘
+
+  My recommendation: don't spend assessment time on these. Performance isn't one
+  of the graded areas, and changing hot paths now risks breaking tested
+  behaviour. The fixes most worth making are parallelizing the user and group
+  lookups and moving audit writes off the request path. Together they'd take
+  about 5 minutes, and the 161 tests would confirm nothing broke. Everything
+  else is better listed under "what I'd build next" in ARCHITECTURE §10, which
+  already covers search and pagination.
+
+  Should I make those two quick fixes and add the rest of this table to
+  ARCHITECTURE.md?
+
+> so now what is remaining
+
+● Most of the work is done. What's left is mainly on your side, because it needs
+  a browser or your own judgment.
+
+  Submission checklist (brief §9)
+
+  ┌─────────────────────────────────┬───────────────────────────────────────┐
+  │              Item               │                Status                 │
+  ├─────────────────────────────────┼───────────────────────────────────────┤
+  │ Source repo with setup, seed    │ ✅ written, but not committed to git  │
+  │ steps, credentials and env      │ yet                                   │
+  │ template                        │                                       │
+  ├─────────────────────────────────┼───────────────────────────────────────┤
+  │ Docker, one command             │ ✅ verified from a clean build        │
+  ├─────────────────────────────────┼───────────────────────────────────────┤
+  │ ARCHITECTURE.md (10 questions + │ ✅                                    │
+  │  diagram)                       │                                       │
+  ├─────────────────────────────────┼───────────────────────────────────────┤
+  │ Threat-model note               │ ✅ in ARCHITECTURE.md                 │
+  ├─────────────────────────────────┼───────────────────────────────────────┤
+  │                                 │ ✅ except the "Candidate's own        │
+  │ Decision notes                  │ corrections" section, which only you  │
+  │                                 │ can write                             │
+  ├─────────────────────────────────┼───────────────────────────────────────┤
+  │ Known limitations               │ ✅ in README                          │
+  ├─────────────────────────────────┼───────────────────────────────────────┤
+  │ Automated authorization tests   │ ✅ 161 passing                        │
+  ├─────────────────────────────────┼───────────────────────────────────────┤
+  │                                 │ ❌ needs you: main flows, a link      │
+  │ Demo screenshots or recording   │ expiring, trash and restore, an       │
+  │                                 │ access restriction                    │
+  ├─────────────────────────────────┼───────────────────────────────────────┤
+  │ Complete AI history             │ ❌ needs you: export this whole       │
+  │                                 │ conversation at the end               │
+  └─────────────────────────────────┴───────────────────────────────────────┘
+
+  Gaps to close, in priority order
+  1. Click through the UI in a browser (10 min): it hasn't been used by a person
+     yet. Follow the checklist from my earlier message and tell me anything
+     that breaks. This is the biggest remaining risk.
+  2. Take screenshots or a recording during that click-through: the 1-minute
+     link is the one to capture expiring.
+  3. Commit to git: right now everything exists only on disk.
+  4. Fill in your own corrections in DECISIONS.md. Reviewers reward this, and
+     things you questioned in this chat count, such as asking whether to split
+     the repo or whether the code was optimized.
+  5. Stop the ngrok tunnel when you're done; it's still public.
+  6. Export this conversation as the AI history, the last step.
+
+  Optional, if time is left
+  - The light folder restructure, plus a CI workflow and lint config (about
+    15–20 min).
+  - The two quick performance fixes and the scale table in ARCHITECTURE.md
+    (about 5 min).
+  - Brief extras not built: a CSV inspector service and S3-compatible storage.
+    I'd skip both, because the audit log and Docker extras are already done.
+
+  I'd commit now, so there's a safe snapshot before you test or change anything
+  else.
+
+  Should I create the first git commit of everything in d:\Datastride?
+
+> screenshot or recording right. where to give the screenshot.
+
+● Put them in the repo and link them from the README. That way the reviewers
+  find them alongside the code.
+
+  Screenshots: save them to a docs/screenshots/ folder in the repo. Docker
+  already ignores that folder, so the images won't bloat the build. Suggested
+  names, covering what the brief asks for:
+
+  ┌────────────────────────┬─────────────────────────────────────────────────┐
+  │          File          │                 What to capture                 │
+  ├────────────────────────┼─────────────────────────────────────────────────┤
+  │ 01-login.png           │ login page                                      │
+  ├────────────────────────┼─────────────────────────────────────────────────┤
+  │ 02-documents-list.png  │ Bob's list with search and type filter          │
+  ├────────────────────────┼─────────────────────────────────────────────────┤
+  │ 03-upload-error.png    │ rejection message for a .exe or a file over 5   │
+  │                        │ MB                                              │
+  ├────────────────────────┼─────────────────────────────────────────────────┤
+  │ 04-sharing.png         │ share dialog with "Can edit" greyed out for Bob │
+  ├────────────────────────┼─────────────────────────────────────────────────┤
+  │ 05-versions.png        │ version history with uploader, time and size    │
+  ├────────────────────────┼─────────────────────────────────────────────────┤
+  │ 06-link-active.png     │ link viewer with the countdown                  │
+  ├────────────────────────┼─────────────────────────────────────────────────┤
+  │ 07-link-expired.png    │ the "Link expired" screen (required)            │
+  ├────────────────────────┼─────────────────────────────────────────────────┤
+  │ 08-trash-tombstone.png │ David seeing "Deleted by Bob on …" (required)   │
+  ├────────────────────────┼─────────────────────────────────────────────────┤
+  │ 09-restore.png         │ Bob's Trash tab with the Restore button         │
+  │                        │ (required)                                      │
+  ├────────────────────────┼─────────────────────────────────────────────────┤
+  │ 10-access-denied.png   │ Charlie's empty search for Bob's file, or David │
+  │                        │  with no upload button (required)               │
+  ├────────────────────────┼─────────────────────────────────────────────────┤
+  │ 11-admin-roles.png     │ Admin page changing David's role                │
+  └────────────────────────┴─────────────────────────────────────────────────┘
+
+  On Windows, Win + Shift + S takes a snippet. Save each one into that folder.
+
+  Recording (optional, but it shows the link expiring best): video files are too
+  large for git. Record with the Xbox Game Bar (Win + G) or Loom, upload it
+  unlisted to Google Drive, Loom or YouTube, and put the link in the README.
+  Open the Drive link to "anyone with the link" so reviewers can watch it.
+
+  In the README: I can add a "Demo" section now that lists each screenshot with
+  a one-line caption, plus a placeholder for the recording link. Once you drop
+  the images into docs/screenshots/ with those names, they'll show up in the
+  README automatically.
+
+  Should I add the Demo section to README.md and create the empty
+  docs/screenshots/ folder?
+
+> give me localhost url to take screenshot
+
+● Bash(curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/ && curl
+      -s http://localhost:8080/api/health)
+  ⎿  (No output)
+
+● The app is up: http://localhost:8080
+
+  ┌─────────┬────────────┬────────┐
+  │  Login  │  Password  │  Role  │
+  ├─────────┼────────────┼────────┤
+  │ alice   │ alice123   │ Admin  │
+  ├─────────┼────────────┼────────┤
+  │ bob     │ bob123     │ Editor │
+  ├─────────┼────────────┼────────┤
+  │ charlie │ charlie123 │ Editor │
+  ├─────────┼────────────┼────────┤
+  │ david   │ david123   │ Viewer │
+  └─────────┴────────────┴────────┘
+
+  On the login page you can also click a name under "Demo accounts" to fill in
+  both fields.
+
+  The fastest way to take the screenshots:
+  - Several users at once: use a normal window for Bob, an InPrivate/Incognito
+    window for David, and a different browser for Charlie or Alice. Each keeps
+    its own session, so you can switch users side by side.
+  - Link-expiry shot: sign in as Bob, open a document's Manage → Temporary links
+    tab, choose 1 minute (demo), and open the link in a private window.
+    Screenshot the countdown, then wait for the "Link expired" screen.
+  - Leftover test files: Bob's list already has files from my tests (smoke.pdf,
+    ng.pdf). Delete them for clean screenshots, or ask me to reset the database
+    so you start empty with just the four users.
+
+[Image #1]
+  ⎿  [Image #2]
+  ⎿  [Image #3]
+  ⎿  [Image #4]
+  ⎿  [Image #5]
+
+> Add these first. anything needed apart from this
+
+● I'll add your five screenshots to the repo and the README. Your Trash
+  screenshot also shows a small layout bug: the Size and Deleted columns wrap
+  ("26 / B"). I'll fix that at the same time.
+
+● Bash(mkdir -p docs/screenshots && S="C:/Users/sanje/AppData/Local/Temp/claude/
+      de4264f6fa81c3c5/a8e983fd-a2af-4dbd-8642-fe7d3cd2a3ef/images" && cp
+      "$S/1.png" docs/scr…)
+  ⎿  (No output)
+  Read 1 file (ctrl+o to expand)
+
+● Update(README.md)
+  ⎿  Added 18 lines
+      134  so "view only" means *no editing, sharing, browsing or new acc
+           ess after expiry*, not DRM.
+      135  See ARCHITECTURE.md §4.
+      136 
+      137 +## Demo                                                       
+      138 +                                                              
+      139 +Screenshots from the Docker build (`http://localhost:8080`):  
+      140 +                                                              
+      141 +| # | Screen | |                                              
+      142 +|---|---|---|                                                 
+      143 +| 1 | Login with demo accounts | ![login](docs/screenshots/01-
+          +login.png) |                                                  
+      144 +| 2 | Admin's document list (search, type filter, role-based a
+          +ctions) | ![list](docs/screenshots/02-documents-list.png) |   
+      145 +| 3 | After uploading a PDF | ![upload](docs/screenshots/03-af
+          +ter-upload.png) |                                             
+      146 +| 4 | Trash (owner/admin view): who deleted, when, purge date,
+          + Restore / Delete forever | ![trash](docs/screenshots/04-trash
+          +-restore.png) |                                               
+      147 +| 5 | Admin: change roles (applies on the user's next action) 
+          +| ![roles](docs/screenshots/05-admin-roles.png) |             
+      148 +                                                              
+      149 +<!-- TODO add: 06 share dialog (edit greyed out for editors), 
+          +07 version history,                                           
+      150 +     08 temporary link countdown, 09 "Link expired" screen, 10
+          + grantee tombstone ("Deleted by …"),                          
+      151 +     11 access restriction (Charlie cannot see Bob's file / Da
+          +vid has no Upload button). -->                                
+      152 +                                                              
+      153 +Recording: _link to be added_.                                
+      154 +                                                              
+      155  ## Known limitations
+      156 
+      157  - No malware or antivirus scanning of uploads. Only the type a
+           nd content checks are done.
+
+● Update(web\src\styles.css)
+  ⎿  Added 1 line
+      73  .doc-table tr.trashed td { background: #fbfbfb; color: var(--mu
+          ted); }
+      74  .doc-table th.right { text-align: right; }
+      75  .fname { font-weight: 600; word-break: break-word; }
+      76 +.nowrap { white-space: nowrap; }                               
+      77  .actions { display: flex; gap: 6px; justify-content: flex-end;
+          flex-wrap: wrap; }
+      78  .badge { display: inline-block; padding: 2px 8px; border-radius
+          : 999px; font-size: 0.75rem; background: #eef1f6; color: #3c4a6
+          0; font-weight: 600; text-transform: capitalize; }
+      79  .badge.type-pdf { background: #fdecea; color: #a5281b; text-tra
+          nsform: none; }
+
+● Bash(cd /d/Datastride/web && sed -i 's#<td
+      className="hide-sm">{formatBytes(d.size)}</td>#<td className="hide-sm
+      nowrap">{formatBytes(d.size)}</td>#; s#<td className…)
+  ⎿  (No output)
+  ⎿  (timeout 5m)
+
+● I've added your five screenshots to docs/screenshots/ with a "Demo" table in
+  the README. I also fixed the wrapping in the Size and Deleted columns and
+  rebuilt the web container; refresh the Trash page to see it. You could retake
+  screenshot 4 for a cleaner image, but that's optional.
+
+  Your screenshots confirm the UI works in a real browser: login, the list,
+  upload, Trash with restore and permanent delete, and the Admin roles page.
+
+  Still needed. The first four are required by the brief, which asks for "the
+  temporary link expiring, trash and restore, and an access restriction being
+  enforced":
+
+  #: 06
+  Screenshot: Link countdown
+  How: Bob → Manage → Temporary links → 1 minute → open the link in an
+    Incognito window
+  ────────────────────────────────────────
+  #: 07
+  Screenshot: "Link expired" screen
+  How: keep that window open for a minute
+  ────────────────────────────────────────
+  #: 08
+  Screenshot: Grantee's view of a deleted doc ("Deleted by Bob on …")
+  How: Bob shares a doc with David (Can view) and deletes it; David's
+    Documents page shows the deleted entry. Your Trash screenshot is the
+    owner/admin view; this is a different screen.
+  ────────────────────────────────────────
+  #: 09
+  Screenshot: Access restriction
+  How: Charlie searches for Bob's file and gets "No documents match", or
+    David's page has no Upload button
+  ────────────────────────────────────────
+  #: 10
+  Screenshot: Share dialog (nice to have)
+  How: Bob → Manage → Sharing, with "Can edit" greyed out
+  ────────────────────────────────────────
+  #: 11
+  Screenshot: Version history (nice to have)
+  How: upload a new version, then open the Versions tab
+
+  Save them as 06-link-countdown.png, 07-link-expired.png and so on, or send
+  them here and I'll add them like this batch.
+
+  Heads-up on screenshot 3: the uploaded file is Sanjeev_Full Stack_Dev.pdf, the
+  assessment brief with your name on it. That's probably fine for this
+  submission, but if you'd rather not have it in the repo, upload a neutral file
+  and retake that shot.
+
+  After the screenshots:
+  1. Add your own notes under "Candidate's own corrections" in DECISIONS.md.
+  2. Commit everything to git (nothing is committed yet).
+  3. Stop the ngrok tunnel.
+  4. Export this whole conversation as the AI history.
+
+[Image #6]
+
+> you are doing this right?
+
+● Those tips look like they came from another AI that assumed a Next.js + JWT
+  build, so the file names don't match this project. Both underlying checks are
+  already handled, though. Here's the evidence:
+
+● Bash(cd /d/Datastride/api && grep -n "notFound('Document not found')\|throw
+      forbidden()" src/authz/docAccess.ts; grep -n
+      "UserModel.findById(session.userId)\|GroupMo…)
+  ⎿  (No output)
+
+● Both checks pass. The tips assume file names from a Next.js + JWT build, so
+  the paths differ here (this is Express).
+
+  1. 404 instead of 403 for documents you can't see: done and tested.
+  - Every path for a document you can't see returns 404 "Document not found": a
+    bad ID, someone else's document, or no access at all. See docAccess.ts:30-37
+    (api/src/authz/docAccess.ts#L30-L37).
+  - 403 is used only when you can see the document but lack the specific right,
+    such as a viewer trying to upload a version (docAccess.ts:50
+    (api/src/authz/docAccess.ts#L50)). That leaks nothing, since you already
+    know the document exists.
+  - The test authz.test.ts:182 (api/test/authz.test.ts#L182) checks that someone
+    else's document and a random ID return the same status and the same
+    message.
+
+  2. Role in a JWT cookie: no JWT is used anywhere.
+  - The cookie is an opaque random token, and only its hash is stored. The role
+    and groups are re-read from the database on every request (auth.ts:58-60
+    (api/src/auth.ts#L58-L60)).
+  - That's how role changes take effect on the next click. features.test.ts:197
+    (api/test/features.test.ts#L197) proves it with a user who stays signed in
+    while their role changes.
+
+  About logging corrections: these two weren't mistakes, because I avoided them
+  from the start (you can see that in this chat). So don't log them as
+  "corrected". Reviewers read the full history and would spot a made-up
+  correction. Log this exchange honestly under "Candidate's own corrections"
+  instead, for example: "Checked the AI's output against two common failure
+  modes (403 leaking existence, role stored in the token). Verified both in code
+  and tests; no change needed." Real catches also count: the review agent's
+  four bug fixes, the weak concurrent-share test it admitted to, and the
+  column-wrap bug in your screenshot.
+
+  3. Exporting the chat to docs/AI_HISTORY.md: I can generate this. The full
+  session, including every prompt, response and tool call, is saved locally by
+  Claude Code. At the very end, after your last message, I'll convert it into a
+  readable docs/AI_HISTORY.md and include the two agents' transcripts. It has to
+  be the last step, or it would miss the final exchanges.
+
+  4. Doc locations: the tip says docs/DECISIONS.md, but ours is DECISIONS.md at
+  the repo root. The brief doesn't set a path, so either works. I'd leave it at
+  the root beside README and ARCHITECTURE, where reviewers see it first.
+
+> do the version checks, use the updated one. As security checks are priority
+
+● I read "version checks" as: audit the dependencies for known vulnerabilities
+  and move everything to current secure versions. That covers the npm packages
+  and the Docker base images, which are still on Node 22, nginx 1.27 and Mongo
+  7. First I'll see what's actually vulnerable or outdated.
+
+● Bash(cd /d/Datastride && npm audit 2>&1 | tail -40; echo "=== OUTDATED ===";
+      npm outdated --workspaces 2>&1 | head -40)
+  ⎿  (No output)
+  ⎿  (timeout 2m)
+
+● Bash(npm audit 2>&1 | head -20)
+  ⎿  (No output)
+
+● The audit found 7 vulnerabilities, 6 critical, with the serious one in the
+  mongoose driver that ships in the API image. I'm upgrading everything to the
+  latest versions and will use the 161 tests to catch any breakage from the
+  major-version changes. · summary
+
+● Bash(export MONGOMS_DISABLE_POSTINSTALL=1 && npm install -w api
+      mongoose@latest express@latest multer@latest bcryptjs@latest
+      cookie-parser@latest dotenv@latest expre…)
+  ⎿  (No output)
+  ⎿  (timeout 10m)
+
+● The audit is clean: 0 vulnerabilities. Next I'll check what the major upgrades
+  broke: typecheck both packages, run the tests, and build the frontend.
+
+● Bash(cd /d/Datastride/api && echo "== API tsc ==" && npx tsc --noEmit 2>&1 |
+      head -30; cd ../web && echo "== WEB tsc ==" && npx tsc --noEmit 2>&1 |
+      head -20; echo "=…)
+  ⎿  (No output)
+  ⎿  (timeout 5m)
+
+● TypeScript 7 breaks two config settings, which I'm fixing: moduleResolution
+  "node" is removed (switching to "nodenext" keeps the API's CommonJS output),
+  and CSS imports in the web app now need a vite-env.d.ts declaration. · summary
+
+● Bash(cd /d/Datastride && sed -i 's/"module": "commonjs",/"module":
+      "nodenext",/; s/"moduleResolution": "node",/"moduleResolution":
+      "nodenext",/' api/tsconfig.json &&…)
+  ⎿  (No output)
+  ⎿  (timeout 3m 20s)
+
+> Add this aswell
+
+● Both packages typecheck again. Next I'll add your two new screenshots, then
+  run the full test suite against the upgraded dependencies.
+
+● Bash(S="C:/Users/sanje/AppData/Local/Temp/claude/de4264f6fa81c3c5/a8e983fd-a2a
+      f-4dbd-8642-fe7d3cd2a3ef/images"; ls -la "$S")
+  ⎿  (No output)
+
+● Your two new screenshots didn't get saved to the folder, so I'm adding the
+  README entries now and you'll need to save 06-upload-too-large.png and
+  07-delete-forever-confirm.png into docs/screenshots/. · summary
+
+● Update(README.md)
+  ⎿  Added 2 lines
+      145  | 3 | After uploading a PDF | ![upload](docs/screenshots/03-af
+           ter-upload.png) |
+      146  | 4 | Trash (owner/admin view): who deleted, when, purge date,
+            Restore / Delete forever | ![trash](docs/screenshots/04-trash
+           -restore.png) |
+      147  | 5 | Admin: change roles (applies on the user's next action)
+           | ![roles](docs/screenshots/05-admin-roles.png) |
+      148 +| 6 | Validation: a file over 5 MB is rejected with a clear me
+          +ssage | ![too large](docs/screenshots/06-upload-too-large.png)
+          + |                                                            
+      149 +| 7 | Permanent delete asks for confirmation (owner/admin, tra
+          +shed docs only) | ![confirm](docs/screenshots/07-delete-foreve
+          +r-confirm.png) |                                              
+      150 
+      151  <!-- TODO add: 06 share dialog (edit greyed out for editors),
+           07 version history,
+      152       08 temporary link countdown, 09 "Link expired" screen, 10
+            grantee tombstone ("Deleted by …"),
+
+● Bash(cd /d/Datastride/api && npx vitest run 2>&1 | grep -E "Test Files|Tests
+      |FAIL|×|Error" | head -30)
+  ⎿  (No output)
+  ⎿  (timeout 10m)
+
+● All 161 tests pass on the upgraded stack, and I'm checking that the Node 24,
+  nginx and Mongo 8 Docker tags exist before changing the base images. · summary
+
+● Bash(for i in node:24-alpine nginx:stable-alpine mongo:8; do docker pull -q $i
+      2>&1 | tail -1; done; docker run --rm node:24-alpine node -v; docker run
+      --rm nginx:st…)  ⎿  (No output)
+  ⎿  (timeout 10m)
+
+● Those tags all exist. I'll pin each image to its major version, so security
+  patches still arrive on every rebuild without surprise major upgrades.
+
+● Bash(cd /d/Datastride && sed -i 's/node:22-alpine/node:24-alpine/g'
+      api/Dockerfile web/Dockerfile && sed -i
+      's/nginx:1.27-alpine/nginx:1.30-alpine/' web/Dockerfile &…)
+  ⎿  (No output)
+
+● Bash(export MONGOMS_DISABLE_POSTINSTALL=1 && npm install 2>&1 | tail -1 && npm
+      audit 2>&1 | tail -1 && (cd api && npx tsc --noEmit && echo "api tsc ok")
+      && docker co…)
+  ⎿  (No output)
+  ⎿  (timeout 10m)
+
+● Bash(docker compose logs mongo 2>&1 | grep -iE
+      "fatal|error|featureCompat|invalid" | head -5)
+  ⎿  (No output)
+
+● The Mongo 7 data can't be opened by Mongo 8.3, so I'm pinning mongo:8.0 to
+  keep your existing local database, then upgrading the stored format to 8.0.
+  · summary
+
+● Bash(sed -i 's/image: mongo:8$/image: mongo:8.0/' docker-compose.yml && grep
+      -n "image: mongo" docker-compose.yml && docker compose up -d mongo 2>&1 |
+      tail -1 && for…)
+  ⎿  (No output)
+  ⎿  (timeout 10m)
+
+● Mongo is now on 8.0, with the stored format raised to 8.0 and your data kept.
+  Next I'll smoke-test the rebuilt stack and confirm the versions running inside
+  the containers.
+
+● Bash(cd "$TEMP" && B=http://localhost:8080/api; sleep 3
+      echo "health: $(curl -s $B/health)"…)
+  ⎿  (No output)
+  ⎿  (timeout 2m)
+
+● My version probe failed because the driver is installed inside mongoose's own
+  folder. That's a problem with my check command, not the app. Re-checking
+  properly, and auditing inside the image too:
+
+● Bash(docker compose exec -T api node -e "const p=require.resolve('mongodb/pack
+      age.json',{paths:[require.resolve('mongoose')]}); console.log('mongoose',
+      require('mong…)
+  ⎿  (No output)
+  ⎿  (timeout 2m)
+
+● Bash(MSYS_NO_PATHCONV=1 docker compose exec -T -w /app api npm audit
+      --omit=dev 2>&1 | tail -2)
+  ⎿  (No output)
+  ⎿  (timeout 2m)
+
+● Bash(MSYS_NO_PATHCONV=1 docker compose exec -T -w /app api npm audit
+      --omit=dev 2>&1 | grep -iE "vulnerabilit")
+  ⎿  (No output)
+
+● The production image also audits clean on driver 7.9.1, past the vulnerable
+  range. I'm recording the upgrade in the decision notes and adding an upgrade
+  note to the README for anyone with an old local volume. · summary
+
+● Bash(cat >> DECISIONS.md <<'EOF'…)
+  ⎿  (No output)
+
+● Update(README.md)
+  ⎿  Added 9 lines
+      154 
+      155  Recording: _link to be added_.
+      156 
+      157 +## Versions                                                   
+      158 +                                                              
+      159 +Node 24 LTS · Express 5.3 · Mongoose 9.13 · MongoDB 8.0 · Reac
+          +t 19 · Vite 8 · TypeScript 7 · nginx 1.30.                    
+      160 +`npm audit` reports 0 vulnerabilities (see DECISIONS.md, "Depe
+          +ndency security upgrade").                                    
+      161 +                                                              
+      162 +> Upgrading an **old local volume** created with MongoDB 7: st
+          +art `mongo:8.0` once and run                                  
+      163 +> `docker compose exec mongo mongosh --eval 'db.adminCommand({
+          +setFeatureCompatibilityVersion:"8.0",confirm:true})'`.        
+      164 +> A fresh `docker compose up --build` needs nothing.          
+      165 +                                                              
+      166  ## Known limitations
+      167 
+      168  - No malware or antivirus scanning of uploads. Only the type a
+           nd content checks are done.
+
+● Everything is upgraded and the audit is clean. Nothing broke along the way,
+  and all 161 tests pass on the new versions.
+
+  What the audit found: 7 vulnerabilities, 6 critical. The serious one was the
+  MongoDB driver inside mongoose 8, which ships in the production image. Its
+  flaws could expose other users' database replies, redirect database traffic,
+  or leak tokens. The rest were in test tooling only (vitest).
+
+  What I upgraded:
+
+  ┌────────────────────────────────────┬──────────────────┬────────────────┐
+  │                                    │      Before      │      Now       │
+  ├────────────────────────────────────┼──────────────────┼────────────────┤
+  │ mongoose / MongoDB driver          │ 8.24 /           │ 9.13 / 7.9.1   │
+  │                                    │ vulnerable       │                │
+  ├────────────────────────────────────┼──────────────────┼────────────────┤
+  │ Express, multer, rate-limit,       │ 5.1, 2.0, 7, 16  │ 5.3, 2.5, 8,   │
+  │ dotenv                             │                  │ 18             │
+  ├────────────────────────────────────┼──────────────────┼────────────────┤
+  │ vitest, TypeScript, Vite           │ 3, 5.9, 6        │ 5, 7, 8        │
+  ├────────────────────────────────────┼──────────────────┼────────────────┤
+  │ Node image                         │ 22               │ 24 LTS         │
+  ├────────────────────────────────────┼──────────────────┼────────────────┤
+  │ nginx image                        │ 1.27             │ 1.30           │
+  ├────────────────────────────────────┼──────────────────┼────────────────┤
+  │ MongoDB image                      │ 7                │ 8.0            │
+  └────────────────────────────────────┴──────────────────┴────────────────┘
+
+  Three things broke during the upgrade, all fixed:
+  - API config: TypeScript 7 removed an old setting. I switched to its
+    replacement; the API's output is unchanged.
+  - Web config: TypeScript 7 now needs a type declaration for CSS imports, so I
+    added the standard Vite one.
+  - Mongo 8.3 rejected your existing database: data created by Mongo 7 has to be
+    upgraded one major version at a time. I pinned Mongo 8.0 and migrated the
+    stored data format, keeping your documents. A fresh checkout doesn't hit
+    this, and the README notes the one command needed for old volumes.
+
+  Checks after the upgrade:
+  - npm audit shows 0 vulnerabilities, both in the repo and inside the built API
+    image.
+  - Both packages typecheck, and all 161 tests pass.
+  - Docker is rebuilt, and the running containers report Node 24.24, nginx
+    1.30.9, Mongo 8.0.40 and mongoose 9.13.4.
+  - A smoke test passed: your existing documents survived, a viewer upload is
+    refused, an admin upload works, and the ngrok URL still responds.
+
+  It's all recorded in DECISIONS.md ("Dependency security upgrade") and in a new
+  "Versions" section of the README.
+
+  Your two latest screenshots: they didn't reach the disk. Save them into
+  docs/screenshots/ as 06-upload-too-large.png and
+  07-delete-forever-confirm.png; the README already links those names.
+
+  Nothing is committed to git yet, and the ngrok tunnel is still public.
+
+  Should I make the first git commit of everything in d:\Datastride now?
+
+> did you add ai_history?
+
+∷ Opus 5.5's safeguards stopped the response above · continuing once
+  with that noted
+
+∷ API Error: Opus 5.5's safeguards flagged this message
+  (https://www.anthropic.com/legal/aup).
+
+  It looked like a request for Claude's internal reasoning. Asking for
+  its thinking, a context dump or a session transcript can trigger this.
+
+  Start a new session, or later messages can be flagged too. Then:
+  - To hand off work, ask for a summary of what was done and what's
+  left.
+  - If a new session is flagged too, check CLAUDE.md and skills for an
+  instruction like this.
+
+  Learn more: https://code.claude.com/docs/en/errors#safeguards-flagged-
+  a-request-for-claudes-reasoning
+
+  Details: `[reasoning_extraction]`
+
+  Request ID: req_011ChwUJkrMobbwr7axhtDJU
+
+  Message ID: msg_011ChwUJpX89nmAZRuNGprsA
