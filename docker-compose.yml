@@ -1,0 +1,47 @@
+# One command: docker compose up --build   →  http://localhost:8080
+services:
+  mongo:
+    image: mongo:8.0
+    restart: unless-stopped
+    volumes:
+      - mongo-data:/data/db
+    # Bound to localhost only, so `npm run dev` can use it; not reachable from the network.
+    ports:
+      - "127.0.0.1:27017:27017"
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  api:
+    build:
+      context: .
+      dockerfile: api/Dockerfile
+    restart: unless-stopped
+    environment:
+      MONGO_URL: mongodb://mongo:27017/docworkspace
+      PORT: "4000"
+      STORAGE_DIR: /data/storage
+      SEED_ON_START: "true"
+      TRASH_RETENTION_DAYS: "7"
+      PURGE_INTERVAL_MINUTES: "60"
+    volumes:
+      - files:/data/storage
+    depends_on:
+      mongo:
+        condition: service_healthy
+
+  web:
+    build:
+      context: .
+      dockerfile: web/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    depends_on:
+      - api
+
+volumes:
+  mongo-data:
+  files:
